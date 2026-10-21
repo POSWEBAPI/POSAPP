@@ -282,7 +282,7 @@ namespace POSAPP.Invoice
                                                       "soInvoiceLineID", "SOInvoiceLineID", "id");
                         invoice.Lines.Add(new ApiInvoiceLine
                         {
-                            InvoiceLineID = lineId != 0 ? lineId : idx,
+                            InvoiceLineID = lineId,     // was: lineId != 0 ? lineId : idx
                             ItemId = ApiClient.Int(l, "itemId", "ItemId", "itemID", "ItemID", "itemNo", "ItemNo"),
                             ItemName = ApiClient.Str(l, "itemName", "ItemName", "itemname"),
                             Qty = Dec(l, "qty", "Qty"),
@@ -317,23 +317,75 @@ namespace POSAPP.Invoice
 
         // Same as processSOReturn in soInvoiceApi.js -> POST /api/SOInvoice/process-return
         // Same as processSOReturn in soInvoiceApi.js -> POST /api/SOInvoice/process-return
+        // REPLACE the existing ProcessSOReturnAsync
         public static async Task ProcessSOReturnAsync(List<ProcessReturnLineDto> lines)
         {
-            if (lines == null || lines.Count == 0) return;
+            if (lines == null || lines.Count == 0)
+                throw new InvalidOperationException("No valid invoice lines to send.");
 
-            ApplyAuthHeader();   // sets the token on _http, which is the client used below
+            ApplyAuthHeader();
 
             string json = JsonSerializer.Serialize(lines);
-            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            System.Diagnostics.Debug.WriteLine("process-return REQUEST: " + json);
 
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
             string url = AppConfig.BaseUrl.TrimEnd('/') + "/api/SOInvoice/process-return";
             var resp = await _http.PostAsync(url, content);
+            string body = await resp.Content.ReadAsStringAsync();
+
+            System.Diagnostics.Debug.WriteLine($"process-return RESPONSE {(int)resp.StatusCode}: {body}");
 
             if (!resp.IsSuccessStatusCode)
-            {
-                string body = await resp.Content.ReadAsStringAsync();
                 throw new Exception($"{(int)resp.StatusCode}: {body}");
+
+            if (body.IndexOf("\"success\":false", StringComparison.OrdinalIgnoreCase) >= 0)
+                throw new Exception("API reported failure: " + body);
+        }
+
+        // NEW
+        public static async Task<string> CreateReturnOrderAsync(object dto)
+        {
+            ApplyAuthHeader();
+
+            string json = JsonSerializer.Serialize(dto);
+            System.Diagnostics.Debug.WriteLine("SO create REQUEST: " + json);
+
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            string url = AppConfig.BaseUrl.TrimEnd('/') + "/api/SalesOrder";   // ← CHECK: same route React uses
+            var resp = await _http.PostAsync(url, content);
+            string body = await resp.Content.ReadAsStringAsync();
+
+            System.Diagnostics.Debug.WriteLine($"SO create RESPONSE {(int)resp.StatusCode}: {body}");
+
+            if (!resp.IsSuccessStatusCode)
+                throw new Exception($"{(int)resp.StatusCode}: {body}");
+
+            return body;
+        }
+
+        // NEW: pulls soNumber out of the create response (any casing)
+        public static string ExtractSONumber(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return null;
+
+                foreach (var n in new[] { "soNumber", "SONumber" })
+                    if (root.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String)
+                        return v.GetString();
+
+                // some APIs wrap it: { data: { soNumber: ... } }
+                foreach (var w in new[] { "data", "Data", "result", "Result" })
+                    if (root.TryGetProperty(w, out var inner) && inner.ValueKind == JsonValueKind.Object)
+                        foreach (var n in new[] { "soNumber", "SONumber" })
+                            if (inner.TryGetProperty(n, out var v2) && v2.ValueKind == JsonValueKind.String)
+                                return v2.GetString();
             }
+            catch { }
+            return null;
         }
 
         // ══════════════════════════════════════════════════════════════════════

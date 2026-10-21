@@ -79,8 +79,10 @@ namespace POSAPP.Sales
         private readonly int _companyId;
         private string _currencySymbol = "P";
         private string _companyName = "", _companyAddress = "", _companyPhone = "", _companyVat = "", _companyWebsite = "", _salesOfficeInfo = "";
+        private string _selectedCustomerAddress = "";
+        private string winpos = "";
 
-   
+
         private int? _selectedCustomerId;
         private string _selectedCustomerName = "";
         private List<POSAPP.CustomerFullDto> _customers = new List<POSAPP.CustomerFullDto>(); 
@@ -162,6 +164,7 @@ namespace POSAPP.Sales
             public bool Added { get; set; }
             public int InvoiceID { get; set; }
             public int InvoiceLineID { get; set; }
+            public int UOMId { get; set; }
         }
 
         private class ReturnLineItem
@@ -182,6 +185,8 @@ namespace POSAPP.Sales
             public decimal LineRefund => LineSubtotal + LineTax;
             public int InvoiceID { get; set; }
             public int InvoiceLineID { get; set; }
+
+            public int UOMId { get; set; }
         }
 
         // ── A4 receipt DTOs ──────────────────────────────────────────────────
@@ -429,6 +434,9 @@ namespace POSAPP.Sales
                 {
                     _selectedCustomerId = cs.CustomerID;
                     _selectedCustomerName = cs.CustomerName;
+                    _selectedCustomerAddress = string.Join(", ",
+                        new[] { cs.Address, cs.City, cs.Country }
+                            .Where(x => !string.IsNullOrWhiteSpace(x)));
                     LoadCustomerInvoices();
                 }
             };
@@ -767,7 +775,7 @@ namespace POSAPP.Sales
                     UnitPrice = r.UnitPrice,
                     DiscountPct = r.DiscountPct,
                     TaxPct = r.TaxPct,
-                    UOM = string.IsNullOrWhiteSpace(r.UOMName) ? "EA" : r.UOMName,
+                    UOMId = r.UOM,                              // ADD
                     Barcode = r.ItemId.ToString(),
                     PurchasedQty = remaining,
                     ReturnQty = 0,
@@ -803,7 +811,7 @@ namespace POSAPP.Sales
                 UnitPrice = c.UnitPrice,
                 DiscountPct = c.DiscountPct,
                 TaxPct = c.TaxPct,
-                UOM = c.UOM,
+                UOMId = c.UOMId,                            // ADD
                 Barcode = c.Barcode,
                 ReturnQty = c.ReturnQty,
                 Reason = "Defective"
@@ -1276,7 +1284,7 @@ namespace POSAPP.Sales
             lblRefundTotal.Text = total > 0 ? $"Refund:  {Fmt(total)}" : "";
             lblRefundTotal.ForeColor = total > 0 ? TextGreen : TextMid;
         }
-   
+
 
         private async void BtnProcessReturn_Click(object sender, EventArgs e)
         {
@@ -1299,6 +1307,20 @@ namespace POSAPP.Sales
             if (totalRefund <= 0)
             { ShowStatus("Return amount is zero.", false); return; }
 
+            // Validate IDs BEFORE confirming, so we never send an empty/invalid request
+            var badLines = _returnLines
+                .Where(l => l.InvoiceID <= 0 || l.InvoiceLineID <= 0 || !int.TryParse(l.Barcode, out _))
+                .ToList();
+            if (badLines.Any())
+            {
+                ShowStatus("Some lines are missing InvoiceID / InvoiceLineID / ItemId from the API.", false);
+                MessageBox.Show(
+                    "These lines have no valid IDs from the server:\n\n" +
+                    string.Join("\n", badLines.Select(l => "• " + l.Name)),
+                    "Cannot Process", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             string invoiceList = string.Join(", ", _returnLines.Select(l => l.SourceInvoiceNo).Distinct());
 
             var confirm = MessageBox.Show(
@@ -1319,7 +1341,70 @@ namespace POSAPP.Sales
 
             try
             {
-                string returnInvNo = SalesReturnRepository.NextReturnInvoiceNo();
+                // ── Build the SalesOrder DTO (SOType = "Return Order") ──
+                var soDto = new
+                {
+                    CompanyID = _companyId,
+                    CustomerId = _selectedCustomerId,
+                    Currency = _currencySymbol,                    // ADD (required)
+                                                                   // CurrencyID = 1,                             // ← CHECK: add if the server asks for it next
+                    DeliveryAddress = string.IsNullOrWhiteSpace(_selectedCustomerAddress)
+                        ? "N/A"
+                        : _selectedCustomerAddress,   // ADD (required)
+                    SOType = "Return Order",
+                    winpos="Y",
+                    SODate = DateTime.Now,
+                    SOAmount = totalRefund,
+                    SOTax = taxRefund,
+                    SOCharges = 0m,
+                    SODiscountAmt = 0m,
+                    Status = "Open",
+                    ReturnReasonCode = _returnReasonCode,
+                    RMANumber = _rmaNumber,
+                    DispositionCode = _dispositionCode,
+                    Lines = _returnLines.Select(l => new
+                    {
+                        ItemId = int.Parse(l.Barcode),
+                        Qty = l.ReturnQty,
+                        UOM = l.UOMId,
+                        UnitPrice = l.UnitPrice,
+                        DiscountPercent = l.DiscountPct,
+                        DiscountAmount = Math.Round(l.UnitPrice * l.ReturnQty * l.DiscountPct / 100m, 2),
+                        TaxPercentage = l.TaxPct,
+                        TaxAmount = l.LineTax,
+                        Charges = 0m,
+                        Total = l.LineRefund
+                    }).ToList(),
+                    Charges = new object[0]
+                };
+
+                var apiLines = _returnLines.Select(l => new ProcessReturnLineDto
+                {
+                    InvoiceID = l.InvoiceID,
+                    InvoiceLineID = l.InvoiceLineID,
+                    ReturnQty = l.ReturnQty
+                }).ToList();
+
+                // 1) Server first. If anything fails, nothing is saved locally.
+                string soResponse = await SalesReturnRepository.CreateReturnOrderAsync(soDto);   // creates record in SQL
+                string returnInvNo = SalesReturnRepository.ExtractSONumber(soResponse)
+                                     ?? SalesReturnRepository.NextReturnInvoiceNo();
+
+                try
+                {
+                    await SalesReturnRepository.ProcessSOReturnAsync(apiLines);                  // reduces invoiced qty
+                }
+                catch (Exception qtyEx)
+                {
+                    // Return order already exists on server; tell the user clearly.
+                    ShowStatus("Return order created, but invoice qty update failed: " + qtyEx.Message, false);
+                    MessageBox.Show(
+                        $"Return order {returnInvNo} was created on the server, but updating the invoiced quantities failed:\n\n" +
+                        qtyEx.Message + "\n\nDo NOT repeat this return. Contact your administrator.",
+                        "Partial Failure", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+
+                // 2) Local copy (only after server accepted the return order)
                 var returnRecord = new SalesReturnRecord
                 {
                     ReturnInvoiceNo = returnInvNo,
@@ -1347,34 +1432,9 @@ namespace POSAPP.Sales
                     }).ToList()
                 };
 
-                // 1) Save locally
                 SalesReturnRepository.EnsureSchema();
                 SalesReturnRepository.SaveReturn(returnRecord);
                 DashboardEventBus.Notify();
-
-                // 2) Reduce invoiced qty on the server (React's processSOReturn)
-                bool serverOk = true;
-                try
-                {
-                    var apiLines = _returnLines
-                        .Where(l => l.InvoiceID > 0 && l.InvoiceLineID > 0 && l.ReturnQty > 0)
-                        .Select(l => new ProcessReturnLineDto
-                        {
-                            InvoiceID = l.InvoiceID,
-                            InvoiceLineID = l.InvoiceLineID,
-                            ReturnQty = l.ReturnQty
-                        }).ToList();
-
-                    await SalesReturnRepository.ProcessSOReturnAsync(apiLines);
-                }
-                catch (Exception apiEx)
-                {
-                    serverOk = false;
-                    ShowStatus("Return saved, but updating invoice quantities failed: " + apiEx.Message, false);
-                    MessageBox.Show(
-                        "The return was saved locally, but the server could not update the invoiced quantities:\n\n" + apiEx.Message,
-                        "Partial Failure", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
 
                 // 3) Stock hook (skipped for Scrap)
                 if (!string.Equals(_dispositionCode, "Scrap", StringComparison.OrdinalIgnoreCase))
@@ -1384,8 +1444,7 @@ namespace POSAPP.Sales
 
                 PrintReturnReceipt(returnRecord);
 
-                if (serverOk)
-                    ShowStatus($"✓ Return {returnInvNo} processed — refund {Fmt(totalRefund)} via {RefundMethodLabel()}.", true);
+                ShowStatus($"✓ Return {returnInvNo} processed — refund {Fmt(totalRefund)} via {RefundMethodLabel()}.", true);
 
                 MessageBox.Show(
                     $"Return processed successfully!\n\nReturn Invoice:  {returnInvNo}\n" +
@@ -1401,7 +1460,8 @@ namespace POSAPP.Sales
             {
                 btnProcessReturn.Enabled = _returnLines.Any();
                 ShowStatus("Return error: " + ex.Message, false);
-                MessageBox.Show("Failed to save return:\n" + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Failed to process return:\n\n" + ex.Message, "Error",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
