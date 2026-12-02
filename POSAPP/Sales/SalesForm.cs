@@ -141,6 +141,9 @@ namespace POSAPP
 
         // ── Float cash ────────────────────────────────────────────────────────
         private Label lblFloatDisplay;
+        private Label lblChargesInfo;
+        private int _totalsParentBaseH = -1;
+        private ToolTip _stockTip = new ToolTip();
 
         // ── Company settings ───────────────────────────────────────────────────
         internal string _currencySymbol = "P";
@@ -211,7 +214,8 @@ namespace POSAPP
 
             // Tax computed on the discounted (taxable) amount — mirrors calculateLine() in React
             public decimal TaxAmt => Math.Round(Total * (TaxPercentage / 100m), 2);
-            public decimal TotalWithTax => Total + TaxAmt; 
+            public decimal TotalWithTax => Total + TaxAmt;
+            public decimal NetWithCharges => Total + Charges;
             public decimal Charges { get; set; } = 0m;
              
         }
@@ -529,7 +533,8 @@ namespace POSAPP
                     try { SalesRepository.EnsureSchema(); } catch (Exception ex) { ShowStatus("DB schema error: " + ex.Message, false); }
                     try { SalesRepository.EnsurePendingInvoiceSchema(); } catch (Exception ex) { ShowStatus("Pending schema error: " + ex.Message, false); }
                     try { SalesRepository.EnsureRecentSalesSchema(); } catch (Exception ex) { ShowStatus("Recent sales error: " + ex.Message, false); }
-                    try { ShiftState.LoadFromDb(_companyId); } catch (Exception ex) { ShowStatus("Shift load error: " + ex.Message, false); }
+                    try { ShiftSchema.Ensure(_dbPath); } catch (Exception ex) { ShowStatus("Shift schema error: " + ex.Message, false); }
+                    try { ShiftState.LoadFromDb(_companyId, CurrentUser.UserInfo.UserID); } catch (Exception ex) { ShowStatus("Shift load error: " + ex.Message, false); }
                 }).ConfigureAwait(true);
 
                 RefreshFloatLabel();
@@ -600,7 +605,7 @@ namespace POSAPP
         {
             try
             {
-                var rows = await Task.Run(() => SalesRepository.GetTodayRecentSales(_companyId)).ConfigureAwait(true);
+                var rows = await Task.Run(() => GetShiftRecentSales()).ConfigureAwait(true);
                 panelRecentSales.SuspendLayout();
                 foreach (var (inv, total, date) in rows.AsEnumerable().Reverse())
                     AppendRecentSaleRow(inv, total, date);
@@ -1054,9 +1059,26 @@ namespace POSAPP
         private void RefreshChargesButtonLabel()
         {
             if (btnCharges == null) return;
+
+            bool hasItems = _cart.Count > 0 && _cart.Any(i => i.Qty > 0);
+            btnCharges.Enabled = hasItems;
+
             decimal total = CompanyChargesTotal();
             btnCharges.Text = _charges.Count == 0 ? "➕ Charges"
                 : (_chargesAllocated ? $"✓ Charges {Fmt(total)}" : $"⚠ Charges {Fmt(total)}");
+
+            if (!hasItems)
+            {
+                // Disabled look
+                btnCharges.BackColor = Color.FromArgb(30, 36, 52);
+                btnCharges.ForeColor = Color.FromArgb(90, 100, 120);
+                btnCharges.Cursor = Cursors.Default;
+                btnCharges.FlatAppearance.MouseOverBackColor = Color.FromArgb(30, 36, 52);
+                return;
+            }
+
+            btnCharges.Cursor = Cursors.Hand;
+            btnCharges.FlatAppearance.MouseOverBackColor = Color.FromArgb(70, 76, 96);
             btnCharges.BackColor = _charges.Count == 0 ? Color.FromArgb(38, 52, 80)
                 : (_chargesAllocated ? AccGreen : AccOrange);
             btnCharges.ForeColor = Color.White;
@@ -4482,7 +4504,9 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
 
         private void BuildStockReductionLabel()
         {
-            if (lblStockReduction != null) return; // already built
+            if (lblStockReduction != null) return;
+            var parent = lblGrandTotal.Parent;
+            _totalsParentBaseH = parent.Height;
 
             lblStockReduction = new Label
             {
@@ -4491,23 +4515,156 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                 ForeColor = AccOrange,
                 BackColor = Color.Transparent,
                 AutoSize = false,
-                TextAlign = ContentAlignment.MiddleLeft,
+                TextAlign = ContentAlignment.TopLeft,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 Size = new Size(lblGrandTotal.Width, 20),
                 Location = new Point(lblGrandTotal.Left, lblGrandTotal.Bottom + 4)
             };
 
-            // Same parent panel that already holds lblSubtotalVal/lblDiscountVal/lblTaxVal/lblGrandTotal
-            lblGrandTotal.Parent.Controls.Add(lblStockReduction);
-            lblStockReduction.BringToFront();
+            lblChargesInfo = new Label
+            {
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                ForeColor = AccCyan,
+                BackColor = Color.Transparent,
+                AutoSize = false,
+                TextAlign = ContentAlignment.TopLeft,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Size = new Size(lblGrandTotal.Width, 20),
+                Location = new Point(lblGrandTotal.Left, lblGrandTotal.Bottom + 28),
+                Visible = false
+            };
 
-            // Push the cash/upi/card split panels down to make room, so it doesn't overlap
-            int shiftDown = lblStockReduction.Height + 4;
-            if (panelSplitCash != null) panelSplitCash.Top += shiftDown;
-            if (panelSplitUpi != null) panelSplitUpi.Top += shiftDown;
-            if (panelSplitCard != null) panelSplitCard.Top += shiftDown;
-            if (panelNumpad != null) panelNumpad.Top += shiftDown;
-            if (lblSplitBalance != null) lblSplitBalance.Top += shiftDown;
+            parent.Controls.Add(lblStockReduction);
+            parent.Controls.Add(lblChargesInfo);
+            lblStockReduction.BringToFront();
+            lblChargesInfo.BringToFront();
+            LayoutTotalsExtras();
+        }
+
+        // Stacks: Grand total → stock reduction → charges, and grows the card to fit
+        private void LayoutTotalsExtras()
+        {
+            if (lblStockReduction == null) return;
+            var parent = lblStockReduction.Parent;
+            if (parent == null) return;
+
+            int y = lblGrandTotal.Bottom + 4;
+            lblStockReduction.Top = y;
+            y += lblStockReduction.Height + 2;
+
+            if (lblChargesInfo != null && lblChargesInfo.Visible)
+            {
+                lblChargesInfo.Top = y;
+                y += lblChargesInfo.Height + 2;
+            }
+
+            if (_totalsParentBaseH > 0)
+                parent.Height = Math.Max(_totalsParentBaseH, y + 6);
+        }
+
+        private void UpdateStockReductionDisplay()
+        {
+            if (lblStockReduction == null) return;
+
+            // Group by item first, so the same item in two UOMs is combined,
+            // and different items stay separate.
+            var groups = _cart
+                .Where(i => i.Qty > 0)
+                .GroupBy(i => i.ItemId > 0 ? "id:" + i.ItemId : "nm:" + i.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(g => new
+                {
+                    Name = g.First().Name,
+                    Base = g.Sum(i => i.Qty * GetUnitsPerPackForCartItem(i)),
+                    Detail = string.Join(" + ", g.Select(i => $"{i.Qty:0.##} {i.UOMName}".Trim()))
+                })
+                .ToList();
+
+            if (groups.Count == 0)
+            {
+                lblStockReduction.Text = "📉 Stock to reduce: 0 unit(s)";
+                lblStockReduction.ForeColor = TextMuted;
+                lblStockReduction.Height = 20;
+                _stockTip.SetToolTip(lblStockReduction, "");
+                LayoutTotalsExtras();
+                return;
+            }
+
+            decimal total = groups.Sum(g => g.Base);
+            string Short(string s) => s.Length > 24 ? s.Substring(0, 22) + "…" : s;
+
+            const int MAX_LINES = 4;
+            var sb = new StringBuilder($"📉 Stock to reduce: {total:0.##} unit(s) · {groups.Count} item(s)");
+            foreach (var g in groups.Take(MAX_LINES))
+                sb.Append($"\n   {Short(g.Name)}: {g.Detail} = {g.Base:0.##}");
+            if (groups.Count > MAX_LINES)
+                sb.Append($"\n   … +{groups.Count - MAX_LINES} more");
+
+            lblStockReduction.Text = sb.ToString();
+            lblStockReduction.ForeColor = AccOrange;
+            lblStockReduction.Height = 8 + 15 * (1 + Math.Min(groups.Count, MAX_LINES) + (groups.Count > MAX_LINES ? 1 : 0));
+
+            // full breakdown on hover
+            _stockTip.SetToolTip(lblStockReduction,
+                string.Join("\n", groups.Select(g => $"{g.Name}: {g.Detail} = {g.Base:0.##} unit(s)")));
+
+            LayoutTotalsExtras();
+        }
+
+        private void UpdateChargesDisplay()
+        {
+            if (lblChargesInfo == null) return;
+
+            if (_charges.Count == 0)
+            {
+                lblChargesInfo.Visible = false;
+                LayoutTotalsExtras();
+                return;
+            }
+
+            decimal allocated = _cart.Sum(i => i.Charges);          // By Qty / Equally → on lines
+            decimal fixedCo = FixedCompanyCharges();               // Fixed → grand total only
+            decimal vendor = VendorChargesTotal();                // recorded only
+
+            var sb = new StringBuilder();
+            if (!_chargesAllocated)
+            {
+                sb.Append("⚠ Charges not allocated — Charges → Allocate");
+                lblChargesInfo.ForeColor = AccOrange;
+            }
+            else
+            {
+                sb.Append($"➕ Charges: {Fmt(allocated + fixedCo)}");
+                if (allocated > 0) sb.Append($"\n   Allocated to lines: {Fmt(allocated)}");
+                if (fixedCo > 0) sb.Append($"\n   Fixed (all items): {Fmt(fixedCo)}");
+                if (vendor > 0) sb.Append($"\n   Vendor (recorded only): {Fmt(vendor)}");
+                lblChargesInfo.ForeColor = AccCyan;
+            }
+
+            lblChargesInfo.Text = sb.ToString();
+            lblChargesInfo.Height = 8 + 15 * (sb.ToString().Split('\n').Length);
+            lblChargesInfo.Visible = true;
+            LayoutTotalsExtras();
+        }
+
+        private void UpdateTotals()
+        {
+            decimal gross = _cart.Sum(i => i.Price * i.Qty);
+            decimal discAmt = _cart.Sum(i => i.DiscountAmt);
+            decimal tax = _taxAlreadyIncluded ? 0m : _cart.Sum(i => i.TaxAmt);
+            decimal grand = GrandTotal();     // single source of truth (company fixed charges + rounding)
+            _subtotal = gross;
+
+            lblSubtotalVal.Text = Fmt(gross);
+            lblDiscountVal.Text = "- " + Fmt(discAmt);
+            lblTaxVal.Text = Fmt(tax);
+            lblGrandTotal.Text = Fmt(grand);
+            lblItemCount.Text = _cart.Sum(i => i.Qty) + " item(s)";
+
+            UpdateSplitDisplay();
+            UpdateGrandTotalBigDisplay();
+            UpdateStockReductionDisplay();
+            UpdateChargesDisplay();
+            RefreshChargesButtonLabel();
         }
         private void RefreshFloatLabel()
         {
@@ -4525,11 +4682,11 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
 
         private void OpenFloatManager()
         {
-            var fm = new FloatManagerForm(_companyId, CurrentUser.UserInfo.UserID, _currencySymbol, _companyName);
-            fm.FormClosed += (s, e) => RefreshFloatLabel();
-            fm.Show(this);
+            ShowStatus(ShiftState.IsOpen
+                ? $"🪙 Float: {Fmt(ShiftState.CurrentFloat)} — shifts are managed from the Shift screen."
+                : "No shift open — open one from the Shift screen.", true);
         }
- 
+
         private void PositionFooterButtons()
         {
             if (panelFooterBar == null) return;
@@ -4591,6 +4748,12 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
         }
         private void ShowChargesDialog()
         {
+            if (_cart.Count == 0 || _cart.All(i => i.Qty <= 0))
+            {
+                ShowStatus("Add items to the cart before adding charges.", false);
+                return;
+            }
+
             float k = this.DeviceDpi / 96f;
             int S(int v) => (int)Math.Round(v * k);
 
@@ -4742,21 +4905,21 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
                     row.Region = MakeRoundedRegion(row.Size, S(8));
 
-                    void Dirty() { _chargesAllocated = false; RefreshChargesButtonLabel(); }
+                    // single Dirty: clears stale allocation, refreshes cart + totals
+                    void Dirty()
+                    {
+                        foreach (var l in _cart) l.Charges = 0m;
+                        _chargesAllocated = false;
+                        RefreshChargesButtonLabel();
+                        RefreshCart();
+                        UpdateTotals();
+                    }
 
                     // Charge type
                     var cmbType = DarkCombo();
                     foreach (var c in _chargesMaster) cmbType.Items.Add(c.ChargesName);
                     int sel = _chargesMaster.FindIndex(c => c.ChargesID == chg.ChargesID);
                     cmbType.SelectedIndex = sel >= 0 ? sel : -1;
-                    cmbType.SelectedIndexChanged += (s, e) =>
-                    {
-                        if (cmbType.SelectedIndex < 0) return;
-                        var picked = _chargesMaster[cmbType.SelectedIndex];
-                        _charges[idx].ChargesID = picked.ChargesID;
-                        _charges[idx].ChargesName = picked.ChargesName;
-                        Dirty();
-                    };
 
                     // Amount
                     var txtAmt = new TextBox
@@ -4787,11 +4950,6 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     var cmbDist = DarkCombo();
                     cmbDist.Items.AddRange(new object[] { "Fixed", "By Quantity", "Equally" });
                     cmbDist.SelectedIndex = Math.Max(0, chg.Type - 1);
-                    cmbDist.SelectedIndexChanged += (s, e) =>
-                    {
-                        _charges[idx].Type = cmbDist.SelectedIndex + 1;
-                        Dirty();
-                    };
 
                     // Converted amount
                     var lblCo = new Label
@@ -4806,7 +4964,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                         Padding = new Padding(0, 0, S(6), 0)
                     };
 
-                    void Recalc()
+                    void Recalc(bool markDirty = true)
                     {
                         var ch = _charges[idx];
                         bool foreign = ch.CurrencyID != DocCurrencyId && ch.Amount > 0;
@@ -4814,7 +4972,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                         ch.CompanyAmount = conv;
 
                         bool vendor = ch.ApplyTo == APPLY_VENDOR;
-                        cmbDist.Enabled = !vendor;      // vendor charges are recorded only, never distributed
+                        cmbDist.Enabled = !vendor;
 
                         if (vendor)
                         {
@@ -4826,8 +4984,18 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                             lblCo.Text = !foreign ? "—" : ok ? "≈ " + Fmt(conv) : "No rate";
                             lblCo.ForeColor = !foreign ? TextMuted : ok ? AccCyan : AccOrange;
                         }
-                        Dirty();
+                        if (markDirty) Dirty();
                     }
+
+                    // Handlers are attached AFTER initial values are set, so building rows doesn't fire them
+                    cmbType.SelectedIndexChanged += (s, e) =>
+                    {
+                        if (cmbType.SelectedIndex < 0) return;
+                        var picked = _chargesMaster[cmbType.SelectedIndex];
+                        _charges[idx].ChargesID = picked.ChargesID;
+                        _charges[idx].ChargesName = picked.ChargesName;
+                        Dirty();
+                    };
                     txtAmt.TextChanged += (s, e) =>
                     {
                         decimal.TryParse(txtAmt.Text, out decimal amt);
@@ -4845,11 +5013,14 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                         _charges[idx].ApplyTo = cmbApply.SelectedIndex == 0 ? APPLY_VENDOR : APPLY_COMPANY;
                         Recalc();
                     };
-                    Recalc();
-                    _chargesAllocated = _chargesAllocated && false;   // opening the dialog doesn't change allocation state
-                    RefreshChargesButtonLabel();
+                    cmbDist.SelectedIndexChanged += (s, e) =>
+                    {
+                        _charges[idx].Type = cmbDist.SelectedIndex + 1;
+                        Dirty();
+                    };
 
-                    // Delete
+                    Recalc(false);   // initial paint only – opening the dialog must not un-allocate
+
                     var btnDel = new Button
                     {
                         Text = "✕",
@@ -4867,7 +5038,15 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     btnDel.Click += (s, e) =>
                     {
                         _charges.RemoveAt(idx);
-                        AllocateChargesCore();
+                        if (_charges.Count > 0 && _chargesAllocated) AllocateChargesCore();
+                        else
+                        {
+                            foreach (var l in _cart) l.Charges = 0m;
+                            _chargesAllocated = false;
+                            RefreshCart();
+                            UpdateTotals();
+                            RefreshChargesButtonLabel();
+                        }
                         RenderRows();
                     };
 
@@ -4883,8 +5062,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     y += rowH + S(6);
                 }
                 listPanel.ResumeLayout();
-            }
-            RenderRows();
+            } 
 
             int btnY = listTop + listH + S(12), btnH = S(36);
             int gap = S(12), btnW = (listW - gap * 2) / 3;
@@ -5689,7 +5867,6 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
 
             panelHotItems.SuspendLayout();
 
-            // Dispose all existing controls
             var oldControls = panelHotItems.Controls.Cast<Control>().ToList();
             panelHotItems.Controls.Clear();
             foreach (var c in oldControls) c.Dispose();
@@ -5698,37 +5875,23 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             panelHotItems.Padding = new Padding(4, 4, 4, 4);
             panelHotItems.BackColor = PanelDark;
 
-            // Dispose old tooltip
             _hotItemsTooltip?.Dispose();
-            _hotItemsTooltip = new ToolTip
-            {
-                AutoPopDelay = 8000,
-                InitialDelay = 400,
-                ReshowDelay = 200,
-                ShowAlways = true
-            };
+            _hotItemsTooltip = new ToolTip { AutoPopDelay = 8000, InitialDelay = 400, ReshowDelay = 200, ShowAlways = true };
 
-            // Sort: top sellers first, then alphabetical
             var sorted = _catalog
-     .GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
-     .Select(g => g.First())
-     .Where(p =>
-     {
-         var (onHand, reserved) = GetStoreStock(p.ItemId);
-         return Math.Max(0m, onHand - reserved) > 0m;   // ← only show items that actually have stock
-     })
-     .OrderByDescending(p =>
-         _salesFrequency.TryGetValue(p.Name, out int freq) ? freq : 0)
-     .ThenBy(p => p.Name)
-     .Take(10)
-     .ToList();
+                .GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .Where(p =>
+                {
+                    var (onHand, reserved) = GetStoreStock(p.ItemId);
+                    return Math.Max(0m, onHand - reserved) > 0m;
+                })
+                .OrderByDescending(p => _salesFrequency.TryGetValue(p.Name, out int freq) ? freq : 0)
+                .ThenBy(p => p.Name)
+                .Take(10)
+                .ToList();
 
-            // ── Layout constants ──────────────────────────────────────────────
-            const int COLS = 4;
-            const int BTN_H = 44;   // compact height (was 58)
-            const int GAP_X = 3;
-            const int GAP_Y = 3;
-            const int PAD = 4;    // panel padding
+            const int COLS = 4, BTN_H = 44, GAP_X = 3, GAP_Y = 3, PAD = 4;
 
             int availW = panelHotItems.ClientSize.Width - PAD * 2 - SystemInformation.VerticalScrollBarWidth;
             int btnW = Math.Max(50, (availW - (COLS - 1) * GAP_X) / COLS);
@@ -5738,13 +5901,9 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             foreach (var (p, i) in sorted.Select((p, i) => (p, i)))
             {
                 bool isTopSeller = _salesFrequency.TryGetValue(p.Name, out int cnt) && cnt > 0;
-
-                // Truncate name tightly for compact card
                 string name = p.Name.Length > 22 ? p.Name[..20] + "…" : p.Name;
 
-                // ── Card panel (replaces the raw Button) ──────────────────────
                 Color accent = CardColorByIndex(i);
-                Color accentD = ControlPaint.Dark(accent, 0.18f);   // darker bottom strip
 
                 int x = PAD + col * (btnW + GAP_X);
                 int y = PAD + row * (BTN_H + GAP_Y);
@@ -5753,21 +5912,14 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                 {
                     Size = new Size(btnW, BTN_H),
                     Location = new Point(x, y),
-                    BackColor = Color.FromArgb(32, 35, 44),   // neutral base
+                    BackColor = Color.FromArgb(32, 35, 44),
                     Cursor = Cursors.Hand,
                     Tag = p
                 };
                 card.Region = MakeRoundedRegion(card.Size, 6);
 
-                // ── Coloured left accent bar (4 px wide) ─────────────────────
-                var bar = new Panel
-                {
-                    Size = new Size(4, BTN_H),
-                    Location = Point.Empty,
-                    BackColor = accent
-                };
-                // round only left corners
-                using (var gp = new System.Drawing.Drawing2D.GraphicsPath())
+                var bar = new Panel { Size = new Size(4, BTN_H), Location = Point.Empty, BackColor = accent };
+                using (var gp = new GraphicsPath())
                 {
                     int r = 6;
                     gp.AddArc(0, 0, r * 2, r * 2, 180, 90);
@@ -5779,11 +5931,9 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     bar.Region = new Region(gp);
                 }
 
-                // ── Name label ────────────────────────────────────────────────
-                string nameDisplay = isTopSeller ? "⭐ " + name : name;
                 var lblName = new Label
                 {
-                    Text = nameDisplay,
+                    Text = isTopSeller ? "⭐ " + name : name,
                     Font = new Font("Segoe UI", 7.5F, FontStyle.Bold),
                     ForeColor = Color.FromArgb(220, 228, 245),
                     BackColor = Color.Transparent,
@@ -5792,11 +5942,9 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     Location = new Point(8, 3),
                     TextAlign = ContentAlignment.MiddleLeft,
                     Cursor = Cursors.Hand,
-                    // Clip long text with ellipsis
                     AutoEllipsis = true
                 };
 
-                // ── Price label ───────────────────────────────────────────────
                 var lblPrice = new Label
                 {
                     Text = FmtShort(p.Price),
@@ -5814,13 +5962,11 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                 card.Controls.Add(lblName);
                 card.Controls.Add(lblPrice);
 
-                // ── Hover effect ──────────────────────────────────────────────
                 void SetHover(bool on)
                 {
                     card.BackColor = on ? Color.FromArgb(40, 55, 85) : PanelDark2;
                     bar.BackColor = on ? ControlPaint.Light(accent, 0.1f) : accent;
                 }
-
                 card.MouseEnter += (s, e) => SetHover(true);
                 card.MouseLeave += (s, e) => SetHover(false);
                 lblName.MouseEnter += (s, e) => SetHover(true);
@@ -5828,7 +5974,6 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                 lblPrice.MouseEnter += (s, e) => SetHover(true);
                 lblPrice.MouseLeave += (s, e) => SetHover(false);
 
-                // ── Tooltip ───────────────────────────────────────────────────
                 string stockInfo = "";
                 try
                 {
@@ -5836,23 +5981,21 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     decimal ssRemaining = Math.Max(0m, ssOnHand - ssReserved);
                     if (ssOnHand > 0 || ssReserved > 0)
                     {
-                        string icon = ssRemaining > 5 ? "✅" : ssRemaining > 0 ? "⚠️" : "❌";
+                        string ico = ssRemaining > 5 ? "✅" : ssRemaining > 0 ? "⚠️" : "❌";
                         stockInfo =
                             $"\n\n📦 On-Hand:   {ssOnHand:F0} units" +
                             $"\n🛒 Reserved:  {ssReserved:F0} units" +
-                            $"\n{icon} Available: {ssRemaining:F0} units";
+                            $"\n{ico} Available: {ssRemaining:F0} units";
                     }
                 }
                 catch { }
 
-                string barcodeInfo = !string.IsNullOrWhiteSpace(p.Barcode)
-                    ? $"\n🔖 Item ID: {p.Barcode}" : "";
+                string barcodeInfo = !string.IsNullOrWhiteSpace(p.Barcode) ? $"\n🔖 Item ID: {p.Barcode}" : "";
+                string tip = $"{p.Name}{barcodeInfo}{stockInfo}";
+                _hotItemsTooltip.SetToolTip(card, tip);
+                _hotItemsTooltip.SetToolTip(lblName, tip);
+                _hotItemsTooltip.SetToolTip(lblPrice, tip);
 
-                _hotItemsTooltip.SetToolTip(card, $"{p.Name}{barcodeInfo}{stockInfo}");
-                _hotItemsTooltip.SetToolTip(lblName, $"{p.Name}{barcodeInfo}{stockInfo}");
-                _hotItemsTooltip.SetToolTip(lblPrice, $"{p.Name}{barcodeInfo}{stockInfo}");
-
-                // ── Click handlers ────────────────────────────────────────────
                 EventHandler onClick = (s, e) => HotItemBtn_Click(card, e);
                 card.Click += onClick;
                 lblName.Click += onClick;
@@ -6720,8 +6863,8 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                 TaxPercentage = defaultTax?.TaxPercentage ?? 0m
             });
 
-            RefreshCart();
-            UpdateTotals();
+            RefreshAfterCartChange();
+
 
             // NEW: warn immediately when the cashier starts a sale with low float
             if (cartWasEmpty && ShiftState.IsOpen && ShiftState.CurrentFloat < 50)
@@ -6778,7 +6921,6 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                 BackColor = alt ? PanelDark2 : PanelDark3,
                 Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top,
                 Cursor = Cursors.Hand
-                // No Region — avoids GDI handle exhaustion
             };
 
             var badge = new Label
@@ -6791,12 +6933,42 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                 Location = new Point(6, (ROW_H - 22) / 2),
                 TextAlign = ContentAlignment.MiddleCenter
             };
-            badge.Region = MakeRoundedRegion(badge.Size, 5);  // small badge is fine
+            badge.Region = MakeRoundedRegion(badge.Size, 5);
 
             string discText = item.DiscountPct > 0 ? $"  {item.DiscountPct:F0}% off" : "";
+            string chgText = item.Charges > 0 ? $"  +{Fmt(item.Charges)} chg" : "";
+
             var lblName = new Label { Text = item.Name, Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), ForeColor = TextWhite, BackColor = Color.Transparent, AutoSize = false, Size = new Size(160, ROW_H), Location = new Point(34, 0), TextAlign = ContentAlignment.MiddleLeft, Cursor = Cursors.Hand };
-            var lblPrice = new Label { Name = "lblCartPrice", Text = $"{_currencySymbol} {item.Price:F2}{discText}", Font = new Font("Segoe UI", 8F), ForeColor = item.DiscountPct > 0 ? AccCyan : TextMuted, BackColor = Color.Transparent, AutoSize = false, Size = new Size(120, ROW_H), Location = new Point(34, 14), TextAlign = ContentAlignment.BottomLeft, Cursor = Cursors.Hand, Tag = "price" };
-            var lblTotal = new Label { Name = "lblRowTotal", Text = Fmt(item.Total), Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), ForeColor = TextGreen, BackColor = Color.Transparent, AutoSize = false, Size = new Size(80, ROW_H), TextAlign = ContentAlignment.MiddleRight, Anchor = AnchorStyles.Top | AnchorStyles.Right, Tag = "total" };
+
+            var lblPrice = new Label
+            {
+                Name = "lblCartPrice",
+                Text = $"{_currencySymbol} {item.Price:F2}{discText}{chgText}",
+                AutoEllipsis = true,
+                Font = new Font("Segoe UI", 8F),
+                ForeColor = item.Charges > 0 ? AccOrange : (item.DiscountPct > 0 ? AccCyan : TextMuted),
+                BackColor = Color.Transparent,
+                AutoSize = false,
+                Size = new Size(120, ROW_H),
+                Location = new Point(34, 14),
+                TextAlign = ContentAlignment.BottomLeft,
+                Cursor = Cursors.Hand,
+                Tag = "price"
+            };
+
+            var lblTotal = new Label
+            {
+                Name = "lblRowTotal",
+                Text = Fmt(item.NetWithCharges),
+                Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
+                ForeColor = TextGreen,
+                BackColor = Color.Transparent,
+                AutoSize = false,
+                Size = new Size(80, ROW_H),
+                TextAlign = ContentAlignment.MiddleRight,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Tag = "total"
+            };
 
             var btnMinus = MakeSmallBtn("−", Point.Empty, AccRed);
             var lblQty = new Label { Name = "lblQty", Text = item.Qty.ToString(), Font = new Font("Segoe UI", 10F, FontStyle.Bold), ForeColor = TextWhite, BackColor = Color.Transparent, Size = new Size(50, 26), TextAlign = ContentAlignment.MiddleCenter, Tag = "qty" };
@@ -6816,7 +6988,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             {
                 decimal unitsPerPack = GetUnitsPerPackForCartItem(captured);
                 decimal available = await GetLiveAvailableStockAsync(
-     captured.ItemId, excludeCartItemName: captured.Name, excludeUom: captured.UOM).ConfigureAwait(true);
+                    captured.ItemId, excludeCartItemName: captured.Name, excludeUom: captured.UOM).ConfigureAwait(true);
                 if (!POSAPP.Printer.StockSettings.AllowOutOfStockSale && (captured.Qty + 1) * unitsPerPack > available)
                 {
                     decimal maxPackQty = Math.Floor(available / unitsPerPack);
@@ -6824,8 +6996,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     return;
                 }
                 captured.Qty++;
-                RefreshCart();
-                UpdateTotals();
+                RefreshAfterCartChange();      // ← was RefreshCart(); UpdateTotals();
             };
 
             EventHandler openPopup = (s, e) => ShowCartItemDialog(captured);
@@ -6836,6 +7007,17 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             row.HandleCreated += (s, e) => { if (s is Panel p) LayoutCartRowRight(p); };
             row.Resize += (s, e) => { if (s is Panel p) LayoutCartRowRight(p); };
             return row;
+        }
+        // Call after ANY cart change (qty, add, delete, discount) so allocated charges never go stale.
+        private void RefreshAfterCartChange()
+        {
+            if (_chargesAllocated && _charges.Count > 0)
+                AllocateChargesCore();          // recalculates, then RefreshCart + UpdateTotals itself
+            else
+            {
+                RefreshCart();
+                UpdateTotals();
+            }
         }
 
         // REPLACE the entire LayoutCartRowRight method:
@@ -7184,6 +7366,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     ShowStatus($"✓ Authorised by {username} ({role}).", true);
                     _cart.Clear();
                     RefreshCart();
+                    UpdateTotals();      // ← ADD
                 }
                 catch (Exception ex)
                 {
@@ -7460,8 +7643,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     dlg.Close();
 
                     _cart.Remove(item);
-                    RefreshCart();
-                    UpdateTotals();
+                    RefreshAfterCartChange();
                     ShowStatus($"✓ Item removed — authorised by {username} ({role}).", true);
                 }
                 catch (Exception ex)
@@ -7737,8 +7919,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     dlg.Close();
 
                     item.Qty--;
-                    RefreshCart();
-                    UpdateTotals();
+                    RefreshAfterCartChange();
                     ShowStatus($"✓ Quantity reduced — authorised by {username} ({role}).", true);
                 }
                 catch (Exception ex)
@@ -7954,8 +8135,8 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             cmbLineTax.SelectedIndex = curTaxIdx >= 0 ? curTaxIdx : 0;
             dlg.Controls.Add(cmbLineTax);
             fieldY += 42;
- 
-             
+
+
             cmbLineTax.Items.Add("No Tax");
             foreach (var t in _taxMaster)
                 cmbLineTax.Items.Add($"{t.TaxCode} ({t.TaxPercentage:F1}%)");
@@ -8164,10 +8345,9 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     {
                         var t = _taxMaster[cmbLineTax.SelectedIndex - 1];
                         item.TaxId = t.TaxId; item.TaxCode = t.TaxCode; item.TaxPercentage = t.TaxPercentage;
-                    } 
+                    }
 
-                    RefreshCart();
-                    UpdateTotals();
+                    RefreshAfterCartChange();   
                     dlg.Close();
                 }
             }
@@ -8236,43 +8416,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             txtSplitCard.Font = new Font("Consolas", 13F, FontStyle.Bold);
         }
 
-        // ══════════════════════════════════════════════════════════════════════
-        private void UpdateTotals()
-        {
-            decimal gross = _cart.Sum(i => i.Price * i.Qty);
-            decimal discAmt = _cart.Sum(i => i.DiscountAmt);
-            decimal after = gross - discAmt;
-            decimal tax = _taxAlreadyIncluded ? 0m : _cart.Sum(i => i.TaxAmt);
-            decimal allocatedCharges = _cart.Sum(i => i.Charges);
-            decimal fixedCharges = _charges.Where(c => c.Type == 1).Sum(c => c.CompanyAmount);
-            decimal grand = after + tax + allocatedCharges + fixedCharges;
-            _subtotal = gross;
-
-            lblSubtotalVal.Text = Fmt(gross);
-            lblDiscountVal.Text = "- " + Fmt(discAmt);
-            lblTaxVal.Text = Fmt(tax);
-            lblGrandTotal.Text = Fmt(grand);
-            lblItemCount.Text = _cart.Sum(i => i.Qty) + " item(s)";
-
-            UpdateSplitDisplay();
-            UpdateGrandTotalBigDisplay();
-            UpdateStockReductionDisplay();
-        }
-        private void UpdateStockReductionDisplay()
-        {
-            if (lblStockReduction == null) return;
-
-            if (_cart.Count == 0)
-            {
-                lblStockReduction.Text = "📉 Stock to reduce: 0 unit(s)";
-                lblStockReduction.ForeColor = TextMuted;
-                return;
-            }
-
-            decimal totalQty = _cart.Sum(i => i.Qty * GetUnitsPerPackForCartItem(i));
-            lblStockReduction.Text = $"📉 Stock to reduce: {totalQty:F0} unit(s)";
-            lblStockReduction.ForeColor = AccOrange;
-        }
+   
         // ── Shows remaining amount due (or change/paid state) in the big centre banner ──
         private void UpdateGrandTotalBigDisplay()
         {
@@ -8284,7 +8428,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
 
             if (_cart.Count == 0)
             {
-                lblGrandTotalBig.Text = "P 0.00";
+                lblGrandTotalBig.Text = Fmt(0m);   // was "P 0.00"
                 lblGrandTotalBig.ForeColor = Color.FromArgb(130, 140, 158); // muted grey
             }
             else if (_isCreditSale)                                   // ← ADD HERE
@@ -8322,7 +8466,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
         {
             decimal pct = nudDiscount.Value;
             foreach (var i in _cart) i.DiscountPct = pct;
-            RefreshCart(); UpdateTotals();
+            RefreshAfterCartChange();
             ShowStatus($"Applied {pct:F1}% discount to all items.", true);
         }
 
@@ -9513,6 +9657,9 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
         private async void btnTenderSale_Click(object sender, EventArgs e)
         {
             if (_cart.Count == 0) { ShowStatus("Cart is empty.", false); return; }
+            if (!EnsureShiftOpenForSale()) return;
+            int saleShiftId = ShiftState.ShiftId;
+            int saleShiftUserId = ShiftState.OpenedByUserId;
 
 
 
@@ -9661,6 +9808,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     {
                         SalesRepository.ConsumeInvoiceNo();
                         SalesRepository.SaveSale(receiptData, _companyId);
+                        StampShiftOnSale(invNo, saleShiftId, saleShiftUserId);
                     }).ConfigureAwait(true);
 
                     _ = LoadStockCacheAsync();   // fire-and-forget, non-blocking

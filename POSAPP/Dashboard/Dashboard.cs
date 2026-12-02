@@ -46,7 +46,6 @@ namespace POSAPP
 
         private const int ONLINE_CACHE_SECONDS = 30;
         private bool? _onlineCache;
-        // Add this with your other private fields at the top of Dashboard.cs
         private (decimal salesToday, int orderCount, int unpaidCount, decimal returnsTotal) _dashStats;
         private DateTime _onlineChecked = DateTime.MinValue;
 
@@ -76,7 +75,7 @@ namespace POSAPP
         private float _glowAlpha = 0f;
         private bool _glowRising = true;
         private Control _logoControl;
-        private EventHandler _dashboardDataChangedHandler; // adjust the delegate type to match DataChanged's actual signature
+        private EventHandler _dashboardDataChangedHandler;
 
         private string _companyAddress = "";
         private string _companyPhone = "";
@@ -86,14 +85,16 @@ namespace POSAPP
 
         private System.Windows.Forms.Timer _refreshTimer;
         private BufferedPanel _payCard;
-        private BufferedPanel[] _statCards = new BufferedPanel[4];
+        private BufferedPanel[] _statCards = new BufferedPanel[7];
         private SalesForm _salesFormInstance;
 
+        // ── Shift gate ────────────────────────────────────────────────────
+        private ShiftManagerForm _shiftGate;
 
         private List<TopSellingProductDto> _topProductsData = new List<TopSellingProductDto>();
         private List<LowStockAlertDto> _lowStockData = new List<LowStockAlertDto>();
         private static readonly string _dbPath =
-    System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ShriPOS.db");
+            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ShriPOS.db");
 
         // ── Animation state ──────────────────────────────────────────────────
         private float _pieAnimProgress = 1f;
@@ -108,8 +109,6 @@ namespace POSAPP
         private string[] _salesChartLabels = new string[7];
         private decimal _salesChartMax = 100m;
         private static float EaseOutCubic(float t) => 1f - (float)Math.Pow(1 - t, 3);
-
-        
 
         private static readonly Color[] _pieColors =
         {
@@ -145,22 +144,18 @@ namespace POSAPP
             btnNavSalesReturn.Visible = RightsManager.CanView(Menu.SalesReturn);
             btnNavInventory.Visible = RightsManager.CanView(Menu.Inventory);
             //btnNavPurchaseOrder.Visible = RightsManager.CanView(Menu.PurchaseOrder);
-            btnNavFloat.Visible = RightsManager.CanView(Menu.FloatEntry);
+
+            // Float entry is now part of the Shift screen — the separate button is retired.
+            btnNavFloat.Visible = false;
+
             btnNavTenderDeclaration.Visible = RightsManager.CanView(Menu.TenderDecl);
-            btnNavCloseShift.Visible = RightsManager.CanView(Menu.CloseShift);
+            btnNavCloseShift.Visible = RightsManager.CanView(Menu.CloseShift) ||
+                                       RightsManager.CanView(Menu.FloatEntry);
             btnNavSettings.Visible = RightsManager.CanView(Menu.PrinterSetting);
             btnNavReports.Visible = RightsManager.CanView(Menu.DayEndReport)
                                            || RightsManager.CanView(Menu.ReturnReport);
-            //btnNavSales.Visible = true;
-            //btnNavSalesReturn.Visible = true;
-            //btnNavInventory.Visible = true;
-            ////btnNavPurchaseOrder.Visible = RightsManager.CanView(Menu.PurchaseOrder);
-            //btnNavFloat.Visible = true;
-            //btnNavTenderDeclaration.Visible = true;
-            //btnNavCloseShift.Visible = true;
-            //btnNavSettings.Visible = true;
-            //btnNavReports.Visible = true;
         }
+
         private bool Guard(string menuKey)
         {
             if (RightsManager.CanView(menuKey)) return true;
@@ -168,6 +163,7 @@ namespace POSAPP
                 "Access Denied", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
+
         private System.Windows.Forms.Timer _clockTimer;
 
         // ══════════════════════════════════════════════════════════════════
@@ -180,19 +176,67 @@ namespace POSAPP
                 ControlStyles.OptimizedDoubleBuffer, true);
             UpdateStyles();
         }
+
+        // ══════════════════════════════════════════════════════════════════
+        // SHIFT GATE
+        // ══════════════════════════════════════════════════════════════════
+        private ShiftManagerForm CreateShiftGate()
+        {
+            if (_shiftGate == null || _shiftGate.IsDisposed)
+            {
+                _shiftGate = new ShiftManagerForm(
+                    CurrentUser.UserInfo.UserID, _selectedCompanyId,
+                    _companyName, _currencySymbol ?? "P");
+                _shiftGate.ShiftStateChanged += (s, e) => OnShiftStateChanged();
+            }
+            return _shiftGate;
+        }
+
+        private void OnShiftStateChanged()
+        {
+            if (this.IsDisposed) return;
+            ApplyShiftLock();
+            RefreshCloseShiftBtn();
+
+            if (ShiftState.IsOpen)
+            {
+                // Shift just opened → land on the dashboard and load this shift's data
+                ShowDashboardHome();
+                _ = RefreshDashboardAsync();
+            }
+            // Shift closed → stay on the Shift screen; ShowPage keeps everything else locked
+        }
+
+        /// <summary>Everything except the Shift button (and profile/logout) is unusable without an open shift.</summary>
+        private void ApplyShiftLock()
+        {
+            bool open = ShiftState.IsOpen;
+            foreach (var b in new Button[]
+            {
+                btnNavDashboard, btnNavSales, btnNavSalesReturn, btnNavInventory,
+                btnNavTenderDeclaration, btnNavSettings, btnNavReports
+            })
+            {
+                if (b != null) b.Enabled = open;
+            }
+        }
+
+        /// <summary>SQL helper — scopes a query to the current shift. Pass an alias like "h." when needed.</summary>
+        private static string ShiftWhere(SQLiteCommand cmd, string alias = "")
+        {
+            cmd.Parameters.AddWithValue("@shiftId", ShiftState.ShiftId);
+            return $" AND {alias}ShiftId = @shiftId";
+        }
+
         // ══════════════════════════════════════════════════════════════════
         // LOAD
         // ══════════════════════════════════════════════════════════════════
         private async void Form2_Load(object sender, EventArgs e)
-        { 
+        {
             LoadCompanyInfo();
 
-            int hour = DateTime.Now.Hour;
-            string greet = hour < 12 ? "Good Morning"
-                         : hour < 17 ? "Good Afternoon"
-                         : "Good Evening";
-            //if (lblGreeting != null)
-            //    lblGreeting.Text = $"{greet}, Admin 👋";
+            panelContent.Visible = false;   // no flash of the dashboard home before the gate decides
+            ApplyShiftLock();               // nav is already locked if login found no open shift
 
             StyleGrid(dgvTransactions);
             SeedGridData();
@@ -203,6 +247,7 @@ namespace POSAPP
             SetActiveNav(btnNavDashboard);
             ApplyMenuRights();
             RepositionNavButtons();
+
             _clockTimer = new System.Windows.Forms.Timer { Interval = 60_000 };
             _clockTimer.Tick += (s, _) =>
             {
@@ -234,16 +279,32 @@ namespace POSAPP
             _onlineChecked = DateTime.UtcNow;
             ShowStatus(_onlineCache == true ? "Online" : "Offline", _onlineCache);
 
-            try { SalesReturnRepository.EnsureSchema(); }
-            catch (Exception ex) { Debug.WriteLine("ReturnSchema: " + ex.Message); }
+            try
+            {
+                SalesReturnRepository.EnsureSchema();
+                ShiftSchema.Ensure(DbPath());   // ShiftId / ShiftUserId on all transaction tables
+            }
+            catch (Exception ex) { Debug.WriteLine("Schema: " + ex.Message); }
 
             await LoadCompanyDataAsync();
+
+            // ── GATE: nothing else is reachable until a shift is open ─────
+            try { await ShiftState.RefreshShiftStatusAsync(_selectedCompanyId, CurrentUser.UserInfo.UserID); }
+            catch (Exception ex) { Debug.WriteLine("Shift refresh failed: " + ex.Message); ShiftState.ClearSession(); }
+
+            ApplyShiftLock();
+            RefreshCloseShiftBtn();
+            if (!ShiftState.IsOpen)
+            {
+                SetActiveNav(btnNavCloseShift);
+                ShowPage(CreateShiftGate());
+            }
+            panelContent.Visible = true;
+
             string sym = _currencySymbol;
             await Task.Run(() => LoadPaymentMethodData(sym));
-            LoadPendingInvoicesGrid();
-              await LoadDashboardWidgetsAsync();
-            await LoadRecentTransactionsAsync();
             await LoadDashboardWidgetsAsync();
+            await LoadRecentTransactionsAsync();
 
             _refreshTimer = new System.Windows.Forms.Timer { Interval = 60_000 };
             _refreshTimer.Tick += async (s, _) =>
@@ -260,6 +321,7 @@ namespace POSAPP
             };
             DashboardEventBus.DataChanged += _dashboardDataChangedHandler;
         }
+
         private string FormatAmount(decimal amount)
         {
             return $"{_currencySymbol} {amount.ToString("N2", System.Globalization.CultureInfo.InvariantCulture)}";
@@ -270,89 +332,88 @@ namespace POSAPP
         // ══════════════════════════════════════════════════════════════════
         private Control _currentPage;   // tracks what's showing
 
-        private async Task<(decimal salesToday, int orderCount, int unpaidCount, decimal returnsTotal)> LoadDashboardStatsAsync()
-        {
-            var local = LoadDashboardStats();   // unpaid + returns always come from SQLite (no API for these yet)
+        // Stats are now always read from the local DB, scoped to the current shift.
+        // (The API invoice list is company-wide and carries no shift/user, so it cannot be used here.)
+        private Task<(decimal salesToday, int orderCount, int unpaidCount, decimal returnsTotal)> LoadDashboardStatsAsync()
+            => Task.Run(() => LoadDashboardStats());
 
-            if (_onlineCache == true && _selectedCompanyId > 0)
-            {
-                try
-                {
-                    var apiRows = await SalesInvoiceApi.GetReprintInvoicesAsync(_selectedCompanyId, 1);
-                    var todayRows = apiRows.Where(r => r.SaleDate.Date == DateTime.Today).ToList();
-                    decimal apiSalesToday = todayRows.Sum(r => r.GrandTotal);
-                    int apiOrderCount = todayRows.Count;
-                    return (apiSalesToday, apiOrderCount, local.unpaidCount, local.returnsTotal);
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine("LoadDashboardStatsAsync API failed, falling back to SQLite: " + ex.Message);
-                }
-            }
-            return local;
-        }
+        /// <summary>Recent transactions grid — only the current shift's invoices.</summary>
         private async Task LoadRecentTransactionsAsync()
         {
             try
             {
-                if (_onlineCache == true && _selectedCompanyId > 0)
+                var rows = await Task.Run(() => LoadRecentShiftInvoices());
+
+                void Bind()
                 {
-                    var apiRows = await SalesInvoiceApi.GetReprintInvoicesAsync(_selectedCompanyId, 1);
-                    var todayRows = apiRows
-                        .Where(r => r.SaleDate.Date == DateTime.Today)
-                        .OrderByDescending(r => r.SaleDate)
-                        .Take(50)
-                        .ToList();
+                    if (dgvTransactions == null || dgvTransactions.IsDisposed) return;
+                    dgvTransactions.Rows.Clear();
 
-                    void BindApiRows()
+                    if (dgvTransactions.Columns.Count > 2)
                     {
-                        dgvTransactions.Rows.Clear();
-
-                        if (dgvTransactions.Columns.Count > 2)
-                        {
-                            dgvTransactions.Columns[2].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
-                            dgvTransactions.Columns[2].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
-                        }
-
-                        if (todayRows.Count == 0)
-                        {
-                            dgvTransactions.Rows.Add("—", "No recent transactions", "", DateTime.Now.ToString("dd MMM hh:mm"), "—");
-                        }
-                        else
-                        {
-                            foreach (var r in todayRows)
-                            {
-                                decimal paid = r.PaidCash + r.PaidDigital + r.PaidCard;
-                                string status = paid >= r.GrandTotal ? "Completed" : "Pending";
-                                dgvTransactions.Rows.Add(
-                                    r.InvoiceNo,
-                                    string.IsNullOrWhiteSpace(r.CustomerName) ? "Walk-in" : r.CustomerName,
-                                    FormatAmount(r.GrandTotal),
-                                    r.SaleDate.ToString("dd MMM hh:mm tt"),
-                                    status);
-                            }
-                        }
+                        dgvTransactions.Columns[2].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+                        dgvTransactions.Columns[2].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
                     }
 
-                    if (dgvTransactions.InvokeRequired) dgvTransactions.Invoke((Action)BindApiRows);
-                    else BindApiRows();
+                    if (rows.Count == 0)
+                        dgvTransactions.Rows.Add("—", "No transactions in this shift", "", DateTime.Now.ToString("dd MMM hh:mm"), "—");
+                    else
+                        foreach (var r in rows)
+                            dgvTransactions.Rows.Add(r);
                 }
-                else
-                {
-                    LoadPendingInvoicesGrid();   // offline fallback — existing SQLite path, unchanged
-                }
+
+                if (this.IsDisposed) return;
+                if (dgvTransactions.InvokeRequired) dgvTransactions.Invoke((Action)Bind);
+                else Bind();
             }
             catch (Exception ex)
             {
-                Debug.WriteLine("LoadRecentTransactionsAsync failed, falling back to SQLite: " + ex.Message);
-                LoadPendingInvoicesGrid();
+                Debug.WriteLine("LoadRecentTransactionsAsync failed: " + ex.Message);
             }
         }
+
+        private List<object[]> LoadRecentShiftInvoices()
+        {
+            var list = new List<object[]>();
+            if (!System.IO.File.Exists(_dbPath) || !ShiftState.IsOpen) return list;
+
+            using var conn = new SQLiteConnection($"Data Source={_dbPath};Version=3;");
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText =
+                @"SELECT InvoiceNo, InvoiceAccountName, TotalInvoiceAmount,
+                         COALESCE(CreatedDate, PostingDate) AS Dt
+                  FROM SOInvoiceHeader
+                  WHERE SalesStatus != 0" + ShiftWhere(cmd) + @"
+                  ORDER BY CreatedDate DESC
+                  LIMIT 50;";
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                string inv = r["InvoiceNo"]?.ToString() ?? "";
+                string cust = r["InvoiceAccountName"]?.ToString();
+                if (string.IsNullOrWhiteSpace(cust)) cust = "Walk-in";
+                decimal tot = r.IsDBNull(2) ? 0m : Convert.ToDecimal(r["TotalInvoiceAmount"]);
+                string rawDt = r["Dt"]?.ToString() ?? "";
+                string dt = DateTime.TryParse(rawDt, out var d) ? d.ToString("dd MMM hh:mm tt") : rawDt;
+                list.Add(new object[] { inv, cust, FormatAmount(tot), dt, "Completed" });
+            }
+            return list;
+        }
+
         // ══════════════════════════════════════════════════════════════════
         // SHOW PAGE — embed forms/panels inside panelContent
         // ══════════════════════════════════════════════════════════════════
         private void ShowPage(Control page)
         {
+            // No open shift → the only reachable screen is the Shift screen
+            if (!ShiftState.IsOpen && !(page is ShiftManagerForm))
+            {
+                page = CreateShiftGate();
+                SetActiveNav(btnNavCloseShift);
+            }
+
             // Stop anything that might still touch dashboard-home controls
             _pieAnimTimer?.Stop();
             _topProdAnimTimer?.Stop();
@@ -375,7 +436,7 @@ namespace POSAPP
             _payCard = null;
             _paymentPanel = null;
             _topProductsPanel = null;
-            _statCards = new BufferedPanel[4];
+            _statCards = new BufferedPanel[7];
 
             _currentPage = page;
             if (page == null) { ShowDashboardHome(); return; }
@@ -389,8 +450,8 @@ namespace POSAPP
                 FormClosedEventHandler onClosed = null;
                 onClosed = (s, e) =>
                 {
-                    form.FormClosed -= onClosed;                 // no duplicate handlers
-                    if (_currentPage == form) ShowDashboardHome(); // only if it was the visible page
+                    form.FormClosed -= onClosed;
+                    if (_currentPage == form) ShowDashboardHome();
                 };
                 form.FormClosed += onClosed;
             }
@@ -415,7 +476,7 @@ namespace POSAPP
         }
 
         // ══════════════════════════════════════════════════════════════════
-        // ANIMATE PROGRESS — now disposal-safe
+        // ANIMATE PROGRESS — disposal-safe
         // ══════════════════════════════════════════════════════════════════
         private System.Windows.Forms.Timer AnimateProgress(
             System.Windows.Forms.Timer existingTimer,
@@ -448,14 +509,14 @@ namespace POSAPP
         // ══════════════════════════════════════════════════════════════════
         public async Task RefreshDashboardAsync()
         {
-            if (this.IsDisposed || _currentPage != null) return; // don't touch dashboard-home widgets while a page is open
+            if (this.IsDisposed || _currentPage != null) return;
 
             try
             {
                 string sym = _currencySymbol ?? "P";
                 await Task.Run(() => LoadPaymentMethodData(sym));
 
-                if (this.IsDisposed || _currentPage != null) return; // re-check after await
+                if (this.IsDisposed || _currentPage != null) return;
 
                 await LoadDashboardWidgetsAsync();
 
@@ -478,20 +539,17 @@ namespace POSAPP
 
         private void ShowDashboardHome()
         {
+            // Without an open shift the "home" is the Shift screen
+            if (!ShiftState.IsOpen) { ShowPage(CreateShiftGate()); return; }
+
             if (_currentPage == null) return;
             _currentPage = null;
-            _statCards = new BufferedPanel[4];
+            _statCards = new BufferedPanel[7];
             panelContent.Controls.Clear();
             BuildContent();
             _ = LoadRecentTransactionsAsync();
             SetActiveNav(btnNavDashboard);
         }
-         
-
-        // Helper to safely call RebuildInner
-        // Remove the call to RebuildInnerIfExists from RefreshDashboardAsync (already done above)
-        // Keep the method but it should only be called on manual full reloads, not auto-refresh
-
 
         // ── Dashboard home ────────────────────────────────────────────────
         private void btnNavDashboard_Click(object sender, EventArgs e)
@@ -503,7 +561,6 @@ namespace POSAPP
         // ── Sales ─────────────────────────────────────────────────────────
         private void btnNavSales_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.Sales)) return;
             if (_selectedCompanyId <= 0)
             {
                 MessageBox.Show("Please select a company before opening Sales.",
@@ -523,15 +580,20 @@ namespace POSAPP
         // ── Inventory ─────────────────────────────────────────────────────
         private void btnNavInventory_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.Inventory)) return;
+            if (_selectedCompanyId <= 0)
+            {
+                MessageBox.Show("Please select a company before opening Inventory.",
+                    "No Company Selected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             SetActiveNav((Button)sender);
-            ShowPage(new ProductCatalogForm(ApiBaseUrl));
+            ShowPage(new ProductCatalogForm(ApiBaseUrl, _selectedCompanyId));
         }
 
         // ── Sales Return ──────────────────────────────────────────────────
         private void btnNavSalesReturn_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.SalesReturn)) return;
             if (_selectedCompanyId <= 0)
             {
                 MessageBox.Show("Please select a company before opening Sales Return.",
@@ -555,7 +617,6 @@ namespace POSAPP
         // ── Pending Invoices ──────────────────────────────────────────────
         private void btnPending_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.PendingInvoice)) return;
             if (_selectedCompanyId <= 0)
             {
                 MessageBox.Show("Please select a company first.",
@@ -571,39 +632,39 @@ namespace POSAPP
             ShowPage(new PendingInvoicesForm(_selectedCompanyId, sym, _salesFormInstance));
         }
 
-        // ── Float Entry ───────────────────────────────────────────────────
+        // ── Float Entry (retired — now part of the Shift screen) ──────────
+        // Kept so the designer's Click wiring still compiles.
         private void btnNavFloat_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.FloatEntry)) return;
-            SetActiveNav(btnNavFloat);
-            ShowPage(new FloatManagerForm(
-                _selectedCompanyId, CurrentUser.UserInfo.UserID,
-                _currencySymbol, _companyName));
+            SetActiveNav(btnNavCloseShift);
+            ShowPage(CreateShiftGate());
         }
 
         // ── Tender Declaration ────────────────────────────────────────────
-        private void btnNavTenderDeclaration_Click(object sender, EventArgs e)
+        private async void btnNavTenderDeclaration_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.TenderDecl)) return;
             SetActiveNav((Button)sender);
-            ShowPage(new TenderDeclarationForm(CurrentUser.UserInfo.UserID, _currencySymbol ?? "P"));
+
+            // Make sure ShiftState is current for the SELECTED company before the gate checks it
+            await ShiftState.RefreshShiftStatusAsync(_selectedCompanyId, CurrentUser.UserInfo.UserID);
+            ApplyShiftLock();
+            RefreshCloseShiftBtn();
+
+            ShowPage(new TenderDeclarationForm(
+                CurrentUser.UserInfo.UserID, _currencySymbol ?? "P", _selectedCompanyId));
         }
 
-        // ── Close Shift ───────────────────────────────────────────────────
+        // ── Shift (float + open + close on one screen) ────────────────────
         private void btnNavCloseShift_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.CloseShift)) return;
             SetActiveNav(btnNavCloseShift);
-            ShowPage(new CloseShiftForm(
-                CurrentUser.UserInfo.UserID, _selectedCompanyId,
-                _companyName, _currencySymbol ?? "P"));
+            ShowPage(CreateShiftGate());
             RefreshCloseShiftBtn();
         }
 
         // ── Settings ──────────────────────────────────────────────────────
         private void btnSettings_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.PrinterSetting)) return;
             SetActiveNav((Button)sender);
             ShowPage(new PrinterSettingsForm());
         }
@@ -611,14 +672,12 @@ namespace POSAPP
         // ── Reports submenu ───────────────────────────────────────────────
         private void btnSubDayEnd_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.DayEndReport)) return;
             ShowPage(new DayEndReportForm(
                 DateTime.Today, _selectedCompanyId, _companyName, "P"));
         }
 
         private void btnSubReturnReport_Click(object sender, EventArgs e)
         {
-            //if (!Guard(Menu.ReturnReport)) return;
             ShowPage(new SalesReturnReportForm(
                 companyId: _selectedCompanyId,
                 company: _companyName,
@@ -669,17 +728,7 @@ namespace POSAPP
 
         private void LoadCompanyInfo()
         {
-        //    _companyName = "Radical Investment Pty Ltd";
-        //    _companyAddress = "FLO-TEK Pipes & Irrigation, PO Box 10723, Lobatse Botswana, BWA";
-        //    _companyPhone = "";
-        //    _companyVat = "BW00000724614-00-05-17";
-        //    _companyWebsite = "www.flotekafrica.com";
-        //    _salesOfficeInfo =
-        //        "Gaborone Sales office|Phone: +267 3972001/3/4|Fax: +267 3872014" +
-        //        "||" +
-        //        "Phakalane Sales Office|Phone: +267 3972001|Fax: +267 3872014" +
-        //        "||" +
-        //        "Francistown Sales office|Phone: +267 2410248|Fax: +267 2410249";
+            // Company info now comes from the API / local CompanyMaster (see LoadCompanyDataAsync).
         }
 
         private void BuildLogoGlow()
@@ -690,8 +739,8 @@ namespace POSAPP
                     c.Name.Equals("lblLogo", StringComparison.OrdinalIgnoreCase))
                 { _logoControl = c; break; }
             }
-             
-            // FIXED — only repaints the small glow area around the logo
+
+            // Only repaints the small glow area around the logo
             _glowTimer = new System.Windows.Forms.Timer { Interval = 30 };
             _glowTimer.Tick += (s, _) =>
             {
@@ -718,81 +767,8 @@ namespace POSAPP
             return "Rs " + amount.ToString("##,##,##0", culture);
         }
 
-        private void LoadPendingInvoicesGrid()
-        {
-            //try
-            //{
-            //    if (dgvTransactions == null) return;
-
-            //    using var conn = new SQLiteConnection($"Data Source={DbPath()};Version=3;");
-            //    conn.Open();
-
-            //    const string sql = @"
-            //SELECT InvoiceNo, CustomerName, GrandTotal, SaleDate, Status
-            //FROM PendingInvoice
-            //WHERE CompanyID = @CompanyID
-            //ORDER BY SaleDate DESC
-            //LIMIT 50;";
-
-            //    using var cmd = new SQLiteCommand(sql, conn);
-            //    cmd.Parameters.AddWithValue("@CompanyID",
-            //        _selectedCompanyId > 0 ? _selectedCompanyId : CurrentUser.CompanyID);
-
-            //    using var reader = cmd.ExecuteReader();
-
-            //    var rows = new List<(string, string, string, string, string)>();
-
-            //    while (reader.Read())
-            //    {
-            //        string inv = reader["InvoiceNo"]?.ToString() ?? "";
-            //        string cust = reader["CustomerName"]?.ToString() ?? "Walk-in";
-            //        decimal tot = reader.IsDBNull("GrandTotal") ? 0m : Convert.ToDecimal(reader["GrandTotal"]);
-            //        string amt = FormatAmount(tot);
-            //        string rawDt = reader["SaleDate"]?.ToString() ?? "";
-            //        string dt = DateTime.TryParse(rawDt, out var d)
-            //            ? d.ToString("dd MMM hh:mm tt")
-            //            : rawDt; 
-
-            //        rows.Add((inv, cust, amt, dt));
-            //    }
-
-            //    // Bind on UI thread
-            //    void BindRows()
-            //    {
-            //        dgvTransactions.Rows.Clear();
-
-            //        // Right-align Amount column (index 2)
-            //        if (dgvTransactions.Columns.Count > 2)
-            //        {
-            //            dgvTransactions.Columns[2].DefaultCellStyle.Alignment =
-            //                DataGridViewContentAlignment.MiddleRight;
-            //            dgvTransactions.Columns[2].HeaderCell.Style.Alignment =
-            //                DataGridViewContentAlignment.MiddleRight;
-            //        }
-
-            //        if (rows.Count == 0)
-            //            dgvTransactions.Rows.Add("—", "No recent transactions", "", DateTime.Now.ToString("dd MMM hh:mm"), "—");
-            //        else
-            //            foreach (var r in rows)
-            //                dgvTransactions.Rows.Add(r.Item1, r.Item2, r.Item3, r.Item4, r.Item5);
-            //    }
-
-            //    if (dgvTransactions.InvokeRequired)
-            //        dgvTransactions.Invoke((Action)BindRows);
-            //    else
-            //        BindRows();
-            //}
-            //catch (Exception ex)
-            //{
-            //    Debug.WriteLine("LoadPendingInvoicesGrid Error: " + ex.Message);
-            //    // Fallback: don't leave grid completely empty
-            //    if (dgvTransactions != null && !dgvTransactions.InvokeRequired)
-            //    {
-            //        dgvTransactions.Rows.Clear();
-            //        dgvTransactions.Rows.Add("—", "Error loading data", "", "", "—");
-            //    }
-            //}
-        }
+        // Legacy offline grid loader — superseded by LoadRecentTransactionsAsync (shift-scoped).
+        private void LoadPendingInvoicesGrid() { }
 
         private async Task LoadTransactionsAsync()
         {
@@ -831,8 +807,7 @@ namespace POSAPP
             void Apply()
             {
                 if (_statusDot == null || _statusDot.IsDisposed ||
-        _statusLabel == null || _statusLabel.IsDisposed) return;
-                if (_statusDot == null || _statusLabel == null) return;
+                    _statusLabel == null || _statusLabel.IsDisposed) return;
                 _statusDot.BackColor = dotColor;
                 _statusLabel.Text = message;
                 _statusLabel.ForeColor = dotColor;
@@ -846,7 +821,6 @@ namespace POSAPP
                 if (online.HasValue) PulseDot();
             }
             if (IsDisposed) return;
-            if (InvokeRequired) Invoke((Action)Apply); else Apply();
             if (InvokeRequired) Invoke((Action)Apply); else Apply();
         }
 
@@ -872,14 +846,7 @@ namespace POSAPP
         // ══════════════════════════════════════════════════════════════════
         // CONNECTIVITY
         // ══════════════════════════════════════════════════════════════════
-        //private const string ApiBaseUrl = "https://localhost:7022";
-        //private const string ApiBaseUrl = "https://purplemoonapi.mythitsolutions.co.in";
-
-        //private const string ApiBaseUrl = "https://Shriposapi.mythitsolutions.co.in";
-
         private static string ApiBaseUrl => AppConfig.BaseUrl;
-
-
 
         private bool GetOnline()
         {
@@ -915,12 +882,12 @@ namespace POSAPP
             lblCompanyTag = MakeTagLabel("Company");
             cmbCompany = MakeCombo();
             cmbCompany.SelectedIndexChanged += cmbCompany_SelectedIndexChanged;
-            DB(cmbCompany);      // ← ADD
+            DB(cmbCompany);
             DB(lblCompanyTag);
 
             lblStoreTag = MakeTagLabel("Store");
             cmbStore = MakeCombo();
-            DB(cmbStore);        // ← ADD
+            DB(cmbStore);
             DB(lblStoreTag);
             cmbStore.SelectedIndexChanged += (s, _) =>
             {
@@ -1006,8 +973,9 @@ namespace POSAPP
             if (lblDateText != null) lblDateText.Text = DateTime.Now.ToString("ddd, dd MMM yyyy  HH:mm");
             PositionTopRightControls();
         }
+
         private static void UpsertRow(SQLiteConnection conn, SQLiteTransaction tx,
-    string table, string keyColumn, Dictionary<string, object> values)
+            string table, string keyColumn, Dictionary<string, object> values)
         {
             // Read the real table schema
             var cols = new List<(string Name, string Type, bool NotNull, bool HasDefault)>();
@@ -1092,12 +1060,12 @@ namespace POSAPP
                     await LoadStoreDataAsync(_selectedCompanyId);
             }
         }
+
         // ══════════════════════════════════════════════════════════════════
         // LOCAL SYNC — keep SQLite in step with what the API returned
         // ══════════════════════════════════════════════════════════════════
         private static void EnsureCompanyStoreTables(SQLiteConnection conn)
         {
-            // No-ops if your tables already exist with a fuller schema
             using (var cmd = new SQLiteCommand(@"
         CREATE TABLE IF NOT EXISTS CompanyMaster (
             CompanyID INTEGER PRIMARY KEY,
@@ -1148,7 +1116,7 @@ namespace POSAPP
                 tx.Commit();
                 Debug.WriteLine($"SyncCompaniesToLocal: {companies.Count} company(ies) synced.");
             }
-            catch (Exception ex) { Debug.WriteLine("SyncCompaniesToLocal FAILED: " + ex); } // full exception, not just Message
+            catch (Exception ex) { Debug.WriteLine("SyncCompaniesToLocal FAILED: " + ex); }
         }
 
         private static void SyncStoresToLocal(List<Store> stores, int companyId)
@@ -1188,7 +1156,6 @@ namespace POSAPP
 
                 // Offline/local login often leaves CurrentUser.CompanyID as 0,
                 // which caused "WHERE CompanyID = 0" to match nothing.
-                // Fall back to loading all companies when we don't have a known ID yet.
                 string sql = CurrentUser.CompanyID > 0
                     ? "SELECT CompanyID, Name FROM CompanyMaster WHERE CompanyID = @CompanyID;"
                     : "SELECT CompanyID, Name FROM CompanyMaster;";
@@ -1243,9 +1210,6 @@ namespace POSAPP
             }
             catch (Exception ex) { Debug.WriteLine("API companies failed: " + ex.Message); return null; }
         }
-
-
-
 
         private async Task LoadStoreDataAsync(int companyId)
         {
@@ -1328,6 +1292,18 @@ namespace POSAPP
         private async void cmbCompany_SelectedIndexChanged(object sender, EventArgs e)
         {
             if (cmbCompany.SelectedItem is not Company selected) return;
+
+            // A shift belongs to the company it was opened under — don't allow switching mid-shift.
+            if (ShiftState.IsOpen && selected.CompanyId != _selectedCompanyId && _selectedCompanyId > 0)
+            {
+                MessageBox.Show("Close the current shift before switching company.",
+                    "Shift Open", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                cmbCompany.SelectedIndexChanged -= cmbCompany_SelectedIndexChanged;
+                cmbCompany.SelectedValue = _selectedCompanyId;
+                cmbCompany.SelectedIndexChanged += cmbCompany_SelectedIndexChanged;
+                return;
+            }
+
             _selectedCompanyId = selected.CompanyId;
             _companyName = selected.CompanyName ?? " ";
             await LoadStoreDataAsync(selected.CompanyId);
@@ -1469,44 +1445,36 @@ namespace POSAPP
             g.DrawPath(border, bPath);
         }
 
-        // ── Payment Methods ───────────────────────────────────────────────
+        // ── Payment Methods (current shift only) ──────────────────────────
         private void LoadPaymentMethodData(string currencySymbol)
         {
             try
             {
-                string today = DateTime.Today.ToString("yyyy-MM-dd");
-
                 using var conn = new SQLiteConnection($"Data Source={DbPath()};Version=3;");
                 conn.Open();
 
-                // Step 1: Get the authoritative total from SOInvoiceHeader (matches stat card exactly)
+                // Step 1: authoritative total for THIS shift (matches the stat card exactly)
                 decimal grandTotal = 0m;
-                const string totalSql = @"
-            SELECT COALESCE(SUM(TotalInvoiceAmount), 0)
-            FROM SOInvoiceHeader
-            WHERE PostingDate = @today AND SalesStatus != 0;";
-                using (var cmd = new SQLiteCommand(totalSql, conn))
+                using (var cmd = new SQLiteCommand(conn))
                 {
-                    cmd.Parameters.AddWithValue("@today", today);
+                    cmd.CommandText = @"
+                        SELECT COALESCE(SUM(TotalInvoiceAmount), 0)
+                        FROM SOInvoiceHeader
+                        WHERE SalesStatus != 0" + ShiftWhere(cmd) + ";";
                     grandTotal = Convert.ToDecimal(cmd.ExecuteScalar() ?? 0m);
                 }
 
-                // Step 2: Get payment breakdown slices
+                // Step 2: payment breakdown for THIS shift
                 var rows = new List<(string Method, decimal Amount)>();
-                const string breakdownSql = @"
-    SELECT p.PaymentType AS PaymentMethod, SUM(p.PaymentAmount) AS TotalAmount
-    FROM SOInvoicePayment p
-    INNER JOIN SOInvoiceHeader h ON h.InvoiceID = p.InvoiceID
-    WHERE h.PostingDate = @today
-      AND h.SalesStatus != 0
-      AND p.PaymentDate LIKE @todayLike
-    GROUP BY p.PaymentType
-    ORDER BY TotalAmount DESC;";
-
-                using (var cmd = new SQLiteCommand(breakdownSql, conn))
+                using (var cmd = new SQLiteCommand(conn))
                 {
-                    cmd.Parameters.AddWithValue("@today", today);
-                    cmd.Parameters.AddWithValue("@todayLike", today + "%");
+                    cmd.CommandText = @"
+                        SELECT p.PaymentType AS PaymentMethod, SUM(p.PaymentAmount) AS TotalAmount
+                        FROM SOInvoicePayment p
+                        INNER JOIN SOInvoiceHeader h ON h.InvoiceID = p.InvoiceID
+                        WHERE h.SalesStatus != 0" + ShiftWhere(cmd, "h.") + @"
+                        GROUP BY p.PaymentType
+                        ORDER BY TotalAmount DESC;";
                     using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
@@ -1518,24 +1486,25 @@ namespace POSAPP
                     }
                 }
 
-                // Step 3: If no breakdown available, show as single slice
+                // Step 3: if no breakdown available, show as single slice
                 if (rows.Count == 0 && grandTotal > 0)
                     rows.Add(("Sales", grandTotal));
-                // Step 4: Cap slice amounts so they never exceed grandTotal
+
+                // Step 4: scale slice amounts so they never exceed grandTotal
                 decimal paymentSum = rows.Sum(r => r.Amount);
 
                 _paymentData = rows.Select((r, i) => new PaymentSlice
                 {
                     Label = r.Method,
                     Amount = paymentSum > 0
-         ? FormatAmount(Math.Round(r.Amount / paymentSum * grandTotal, 2))  // ✅ uses FormatAmount (fixed above)
-         : FormatAmount(r.Amount),
+                        ? FormatAmount(Math.Round(r.Amount / paymentSum * grandTotal, 2))
+                        : FormatAmount(r.Amount),
                     Percentage = paymentSum > 0
-         ? (double)Math.Round(r.Amount / paymentSum * 100, 1)
-         : 0d
+                        ? (double)Math.Round(r.Amount / paymentSum * 100, 1)
+                        : 0d
                 }).ToList();
 
-                _paymentTotal = FormatAmount(grandTotal);  // ✅ uses FormatAmount
+                _paymentTotal = FormatAmount(grandTotal);
             }
             catch (Exception ex)
             {
@@ -1658,66 +1627,6 @@ namespace POSAPP
                 ly += 21;
             }
         }
-        //private void PaintPaymentMethods(object sender, PaintEventArgs e)
-        //{
-        //    var p = (Panel)sender;
-        //    var g = e.Graphics;
-        //    g.SmoothingMode = SmoothingMode.AntiAlias;
-
-        //    using var bgBr = new SolidBrush(CardWhite);
-        //    using var bgPath = MakeRoundedPath(p.ClientRectangle, 12);
-        //    g.FillPath(bgBr, bgPath);
-
-        //    g.DrawString("Payment Methods", F_H2, new SolidBrush(TextDark), new PointF(16, 16));
-        //    // g.DrawString("Breakdown by type", F_Small, new SolidBrush(TextMuted), new PointF(16, 40));
-
-        //    if (_paymentData == null || _paymentData.Count == 0)
-        //    {
-        //        using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        //        g.DrawString("No payment data", F_Body, new SolidBrush(TextMuted),
-        //            new RectangleF(0, 0, p.Width, p.Height), sf);
-        //        return;
-        //    }
-
-        //    var pays = _paymentData.Select((d, i) => (
-        //        Label: d.Label,
-        //        Pct: d.Percentage,
-        //        Color: _pieColors[i % _pieColors.Length],
-        //        Amount: d.Amount
-        //    )).ToArray();
-
-        //    string total = _paymentTotal ?? "P 0";
-        //    int cx = p.Width / 2, cy = 140, outerR = 58, innerR = 40;
-        //    float startAngle = -90f;
-
-        //    // Pie slices
-        //    foreach (var slice in pays)
-        //    {
-        //        float sweep = (float)(slice.Pct * 3.6);
-        //        if (sweep <= 0) continue;
-        //        using var br = new SolidBrush(slice.Color);
-        //        g.FillPie(br, cx - outerR, cy - outerR, outerR * 2, outerR * 2, startAngle, sweep);
-        //        startAngle += sweep;
-        //    }
-
-        //    // Donut hole
-        //    g.FillEllipse(new SolidBrush(CardWhite), cx - innerR, cy - innerR, innerR * 2, innerR * 2);
-        //    using var cSf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        //    g.DrawString(total, new Font("Segoe UI", 7F, FontStyle.Bold), new SolidBrush(TextDark),
-        //        new RectangleF(cx - innerR, cy - innerR, innerR * 2, innerR * 2), cSf);
-
-        //    // Legend
-        //    int ly = cy + outerR + 18;
-        //    foreach (var slice in pays)
-        //    {
-        //        g.FillEllipse(new SolidBrush(slice.Color), 16, ly + 4, 9, 9);
-        //        g.DrawString(slice.Label, F_Small, new SolidBrush(TextMuted), new PointF(30, ly));
-        //        using var sfR = new StringFormat { Alignment = StringAlignment.Far };
-        //        g.DrawString($"{slice.Amount}  {slice.Pct:F1}%", F_Small, new SolidBrush(TextDark),
-        //            new RectangleF(0, ly, p.Width - 14, 17), sfR);
-        //        ly += 21;
-        //    }
-        //}
 
         // ══════════════════════════════════════════════════════════════════
         // NAV
@@ -1741,80 +1650,8 @@ namespace POSAPP
         private void NavBtn_MouseEnter(object sender, EventArgs e) { var b = (Button)sender; if (b != _activeNav) b.BackColor = Color.FromArgb(24, 52, 96); }
         private void NavBtn_MouseLeave(object sender, EventArgs e) { var b = (Button)sender; if (b != _activeNav) b.BackColor = Color.Transparent; }
 
-        //private void btnNavSales_Click(object sender, EventArgs e)
-        //{
-        //    if (_selectedCompanyId <= 0)
-        //    {
-        //        MessageBox.Show("Please select a company before opening Sales.",
-        //            "No Company Selected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        //        return;
-        //    }
-        //    SetActiveNav((Button)sender);
-        //    if (_salesFormInstance == null || _salesFormInstance.IsDisposed)
-        //    {
-        //        _salesFormInstance = new SalesForm(_selectedCompanyId);
-        //        _salesFormInstance._useD365 = true;
-        //    }
-        //    _salesFormInstance.Show();
-        //    _salesFormInstance.BringToFront();
-        //    _salesFormInstance.Focus();
-        //    if (_salesFormInstance.WindowState == FormWindowState.Minimized)
-        //        _salesFormInstance.WindowState = FormWindowState.Normal;
-        //}
-
-      
-
         private void btnNavProfile_Click(object sender, EventArgs e)
             => panelProfileSubmenu.Visible = !panelProfileSubmenu.Visible;
-
-      
-
-        
-
-        //private void btnNavFloat_Click(object sender, EventArgs e)
-        //{
-        //    SetActiveNav(btnNavFloat);
-        //    new FloatManagerForm(_selectedCompanyId, CurrentUser.UserInfo.UserID, _currencySymbol, _companyName).Show();
-        //}
-        //private void btnPending_Click(object sender, EventArgs e)
-        //{
-        //    if (_salesFormInstance == null || _salesFormInstance.IsDisposed)
-        //    {
-        //        if (_selectedCompanyId <= 0)
-        //        {
-        //            MessageBox.Show("Please select a company first.",
-        //                "No Company Selected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        //            return;
-        //        }
-        //        _salesFormInstance = new SalesForm(_selectedCompanyId);
-        //        _salesFormInstance._useD365 = true;
-        //    }
-
-        //    string sym = _salesFormInstance._currencySymbol;
-        //    new PendingInvoicesForm(_selectedCompanyId, sym, _salesFormInstance).ShowDialog(this);
-        //}
-
-        //private void btnNavSalesReturn_Click(object sender, EventArgs e)
-        //{
-        //    SetActiveNav(btnNavSalesReturn);
-        //    var form = new SalesReturnForm(
-        //        _selectedCompanyId, _currencySymbol, _companyName,
-        //        _companyAddress ?? "", _companyPhone ?? "",
-        //        _companyVat ?? "", _companyWebsite ?? "", _salesOfficeInfo ?? "");
-        //    form.Show(this);
-        //    form.BringToFront();
-        //}
-
-        //private void btnSubReturnReport_Click(object sender, EventArgs e)
-        //{
-        //    new SalesReturnReportForm(
-        //        companyId: _selectedCompanyId,
-        //        company: _companyName,
-        //        currency: _currencySymbol,
-        //        from: DateTime.Now.Date,
-        //        to: DateTime.Now.Date.AddDays(1)
-        //    ).Show(this);
-        //}
 
         // ══════════════════════════════════════════════════════════════════
         // WINDOW CONTROLS
@@ -1843,6 +1680,7 @@ namespace POSAPP
             {
                 login.CurrentUser.Clear();
                 RightsManager.Clear();// clear session
+                ShiftState.ClearSession();   // next user must never inherit this shift
 
                 var loginForm = new login();
                 loginForm.Show();
@@ -1853,19 +1691,6 @@ namespace POSAPP
         }
 
         private void btnNavReports_Click(object sender, EventArgs e) => ShowReportsPopup();
-
-        //private void btnSubDayEnd_Click(object sender, EventArgs e)
-        //{
-        //    new DayEndReportForm(DateTime.Today, _selectedCompanyId, _companyName, "P").Show(this);
-        //}
-
-        //private void btnNavCloseShift_Click(object sender, EventArgs e)
-        //{
-        //    SetActiveNav(btnNavCloseShift);
-        //    new CloseShiftForm(CurrentUser.UserInfo.UserID, _selectedCompanyId, _companyName, _currencySymbol ?? "P")
-        //        .ShowDialog(this);
-        //    RefreshCloseShiftBtn();
-        //}
 
         private void RefreshCloseShiftBtn()
         {
@@ -1931,7 +1756,7 @@ namespace POSAPP
             _lowStockData = lowStock ?? new List<LowStockAlertDto>();
 
             string sym = _currencySymbol ?? "P";
-            foreach (var prod in topProds)
+            foreach (var prod in _topProductsData)
                 prod.PriceFormatted = $"{sym} {prod.UnitPrice.ToString("N2", System.Globalization.CultureInfo.InvariantCulture)}";
 
             _dashStats = stats;
@@ -1946,7 +1771,6 @@ namespace POSAPP
             _payCard?.Invalidate();
             _paymentPanel?.Invalidate();
         }
-         
 
         private void btnNavPurchaseOrder_Click(object sender, EventArgs e)
         {
@@ -1954,31 +1778,6 @@ namespace POSAPP
             ShowPage(new POSAPP.Sales.PurchaseOrderForm(_selectedCompanyId, _currencySymbol));
         }
 
-
-
-        // REPLACE existing ApplyWidgetData
-        // REPLACE existing ApplyWidgetData
-        private void ApplyWidgetData(List<TopSellingProductDto> topProds, List<LowStockAlertDto> lowStock)
-        {
-            _topProductsData = topProds ?? new List<TopSellingProductDto>();
-            _lowStockData = lowStock ?? new List<LowStockAlertDto>();
-
-            string sym = _currencySymbol ?? "P";
-            foreach (var prod in topProds)
-                prod.PriceFormatted = $"{sym} {prod.UnitPrice.ToString("N2", System.Globalization.CultureInfo.InvariantCulture)}";
-
-            _dashStats = LoadDashboardStats();
-
-            _statAnimTimer = AnimateProgress(_statAnimTimer, v => _statAnimProgress = v,
-        () => { if (_statCards != null) foreach (var sc in _statCards) sc?.Invalidate(); },
-        durationMs: 1700);
-            _topProdAnimTimer = AnimateProgress(_topProdAnimTimer, v => _topProdAnimProgress = v,
-    () => _topProductsPanel?.Invalidate(),
-    durationMs: 1700);
-
-            _payCard?.Invalidate();
-            _paymentPanel?.Invalidate();
-        }
         // ══════════════════════════════════════════════════════════════════
         // MODULE HOVER
         // ══════════════════════════════════════════════════════════════════
@@ -2032,102 +1831,101 @@ namespace POSAPP
             return new Region(path);
         }
 
-
         private static void DB(Control c) =>
-    typeof(Control).GetProperty("DoubleBuffered",
-        System.Reflection.BindingFlags.NonPublic |
-        System.Reflection.BindingFlags.Instance)
-        ?.SetValue(c, true, null);
+            typeof(Control).GetProperty("DoubleBuffered",
+                System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Instance)
+                ?.SetValue(c, true, null);
+
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             if (keyData == Keys.Escape) { btnLogout_Click(null, null); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
-     protected override void OnFormClosed(FormClosedEventArgs e)
+        protected override void OnFormClosed(FormClosedEventArgs e)
         {
             if (_dashboardDataChangedHandler != null)
                 DashboardEventBus.DataChanged -= _dashboardDataChangedHandler;
             _clockTimer?.Stop(); _clockTimer?.Dispose();
-    _refreshTimer?.Stop(); _refreshTimer?.Dispose();
-    _pieAnimTimer?.Stop(); _pieAnimTimer?.Dispose();
-    _topProdAnimTimer?.Stop(); _topProdAnimTimer?.Dispose();
-    _chartAnimTimer?.Stop(); _chartAnimTimer?.Dispose();
-    _statAnimTimer?.Stop(); _statAnimTimer?.Dispose();
+            _refreshTimer?.Stop(); _refreshTimer?.Dispose();
+            _pieAnimTimer?.Stop(); _pieAnimTimer?.Dispose();
+            _topProdAnimTimer?.Stop(); _topProdAnimTimer?.Dispose();
+            _chartAnimTimer?.Stop(); _chartAnimTimer?.Dispose();
+            _statAnimTimer?.Stop(); _statAnimTimer?.Dispose();
             _resizeDebounce?.Stop(); _resizeDebounce?.Dispose();
+            _shiftGate?.Dispose();
             base.OnFormClosed(e);
-}
+        }
+
+        // ── Stat cards — current shift only ───────────────────────────────
         private (decimal salesToday, int orderCount, int unpaidCount, decimal returnsTotal) LoadDashboardStats()
         {
             decimal salesToday = 0m;
             int orderCount = 0;
             int unpaidCount = 0;
             decimal returnsTotal = 0m;
-            string today = DateTime.Today.ToString("yyyy-MM-dd");
 
-            if (!System.IO.File.Exists(_dbPath)) return (salesToday, orderCount, unpaidCount, returnsTotal);
+            if (!System.IO.File.Exists(_dbPath) || !ShiftState.IsOpen)
+                return (salesToday, orderCount, unpaidCount, returnsTotal);
 
             try
             {
-                using var conn = new System.Data.SQLite.SQLiteConnection(
-                    $"Data Source={_dbPath};Version=3;");
+                using var conn = new SQLiteConnection($"Data Source={_dbPath};Version=3;");
                 conn.Open();
 
-                // Total sales today — use PostingDate
+                // Total sales this shift
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.CommandText = @"
-                SELECT COALESCE(SUM(TotalInvoiceAmount), 0)
-                FROM SOInvoiceHeader
-                WHERE PostingDate = @today
-                  AND SalesStatus != 0;";
-                    cmd.Parameters.AddWithValue("@today", today);
+                        SELECT COALESCE(SUM(TotalInvoiceAmount), 0)
+                        FROM SOInvoiceHeader
+                        WHERE SalesStatus != 0" + ShiftWhere(cmd) + ";";
                     salesToday = Convert.ToDecimal(cmd.ExecuteScalar() ?? 0m);
                 }
 
-                // Order count today — use PostingDate
+                // Order count this shift
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.CommandText = @"
-                SELECT COUNT(*)
-                FROM SOInvoiceHeader
-                WHERE PostingDate = @today
-                  AND SalesStatus != 0;";
-                    cmd.Parameters.AddWithValue("@today", today);
+                        SELECT COUNT(*)
+                        FROM SOInvoiceHeader
+                        WHERE SalesStatus != 0" + ShiftWhere(cmd) + ";";
                     orderCount = Convert.ToInt32(cmd.ExecuteScalar() ?? 0);
                 }
 
-                // Unpaid invoice count from PendingInvoices
+                // Unpaid invoices raised this shift
+                // (to show ALL outstanding unpaid invoices instead, drop the ShiftWhere call)
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.CommandText = @"
-                SELECT COUNT(*)
-                FROM PendingInvoice
-                WHERE Status = 'Unpaid';";
+                        SELECT COUNT(*)
+                        FROM PendingInvoice
+                        WHERE Status = 'Unpaid'" + ShiftWhere(cmd) + ";";
                     try { unpaidCount = Convert.ToInt32(cmd.ExecuteScalar() ?? 0); }
                     catch { unpaidCount = 0; }
                 }
 
-                // Sales returns total today
+                // Sales returns this shift
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.CommandText = @"
-                SELECT COALESCE(SUM(RefundTotal), 0)
-                FROM SalesReturnHeader
-                WHERE DATE(ReturnDate) = @today;";
-                    cmd.Parameters.AddWithValue("@today", today);
+                        SELECT COALESCE(SUM(RefundTotal), 0)
+                        FROM SalesReturnHeader
+                        WHERE 1 = 1" + ShiftWhere(cmd) + ";";
                     try { returnsTotal = Convert.ToDecimal(cmd.ExecuteScalar() ?? 0m); }
                     catch { returnsTotal = 0m; }
                 }
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine("LoadDashboardStats: " + ex.Message);
+                Debug.WriteLine("LoadDashboardStats: " + ex.Message);
             }
 
             return (salesToday, orderCount, unpaidCount, returnsTotal);
         }
 
+        // 7-day trend chart: intentionally NOT shift-scoped (it's a day-by-day trend)
         private (decimal[] vals, string[] labels) LoadSalesOverviewData()
         {
             var vals = new decimal[7];
@@ -2149,11 +1947,11 @@ namespace POSAPP
                 conn.Open();
 
                 const string sql = @"
-            SELECT PostingDate, COALESCE(SUM(TotalInvoiceAmount), 0) AS DayTotal
-            FROM SOInvoiceHeader
-            WHERE PostingDate BETWEEN @fromDate AND @toDate
-              AND SalesStatus != 0
-            GROUP BY PostingDate;";
+                    SELECT PostingDate, COALESCE(SUM(TotalInvoiceAmount), 0) AS DayTotal
+                    FROM SOInvoiceHeader
+                    WHERE PostingDate BETWEEN @fromDate AND @toDate
+                      AND SalesStatus != 0
+                    GROUP BY PostingDate;";
 
                 using var cmd = new SQLiteCommand(sql, conn);
                 cmd.Parameters.AddWithValue("@fromDate", today.AddDays(-6).ToString("yyyy-MM-dd"));
@@ -2184,43 +1982,44 @@ namespace POSAPP
 
             return (vals, labels);
         }
+
         private void StatCard_Click(int index)
         {
             switch (index)
             {
-                case 0: // Total Sales Today
-                    ShowStatDetail("Sales Today",
+                case 0: // Total Sales (this shift)
+                    ShowStatDetail("Sales — Current Shift",
                         @"SELECT InvoiceNo, InvoiceAccountName, TotalInvoiceAmount, PostingDate
-                  FROM SOInvoiceHeader
-                  WHERE PostingDate = @today AND SalesStatus != 0
-                  ORDER BY CreatedDate DESC;",
+                          FROM SOInvoiceHeader
+                          WHERE SalesStatus != 0 AND ShiftId = @shiftId
+                          ORDER BY CreatedDate DESC;",
                         new[] { "Invoice No", "Customer", "Amount", "Date" });
                     break;
 
-                case 1: // Sales Orders
-                    ShowStatDetail("Sales Orders Today",
+                case 1: // Sales Orders (this shift)
+                    ShowStatDetail("Sales Orders — Current Shift",
                         @"SELECT InvoiceNo, InvoiceAccountName, TotalInvoiceAmount, SalesStatus
-                  FROM SOInvoiceHeader
-                  WHERE PostingDate = @today AND SalesStatus != 0
-                  ORDER BY CreatedDate DESC;",
+                          FROM SOInvoiceHeader
+                          WHERE SalesStatus != 0 AND ShiftId = @shiftId
+                          ORDER BY CreatedDate DESC;",
                         new[] { "Invoice No", "Customer", "Amount", "Status" });
                     break;
 
-                case 2: // Unpaid Invoices
-                    ShowStatDetail("Unpaid Invoices",
+                case 2: // Unpaid Invoices (this shift)
+                    ShowStatDetail("Unpaid Invoices — Current Shift",
                         @"SELECT InvoiceNo, CustomerName, GrandTotal, SaleDate
-                  FROM PendingInvoice
-                  WHERE Status = 'Unpaid'
-                  ORDER BY SaleDate DESC;",
+                          FROM PendingInvoice
+                          WHERE Status = 'Unpaid' AND ShiftId = @shiftId
+                          ORDER BY SaleDate DESC;",
                         new[] { "Invoice No", "Customer", "Amount", "Date" });
                     break;
 
-                case 3: // Sales Returns
-                    ShowStatDetail("Sales Returns Today",
+                case 3: // Sales Returns (this shift)
+                    ShowStatDetail("Sales Returns — Current Shift",
                         @"SELECT ReturnInvoiceNo, CustomerName, RefundTotal, ReturnDate
-                  FROM SalesReturnHeader
-                  WHERE DATE(ReturnDate) = @today
-                  ORDER BY ReturnDate DESC;",
+                          FROM SalesReturnHeader
+                          WHERE ShiftId = @shiftId
+                          ORDER BY ReturnDate DESC;",
                         new[] { "Return No", "Customer", "Refund", "Date" });
                     break;
             }
@@ -2300,8 +2099,8 @@ namespace POSAPP
                 ForeColor = Color.White,
                 Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
                 Padding = new Padding(6, 7, 4, 7),
-                SelectionBackColor = C_Navy,      // ADD
-                SelectionForeColor = Color.White  // ADD
+                SelectionBackColor = C_Navy,
+                SelectionForeColor = Color.White
             };
             dgv.EnableHeadersVisualStyles = false;
             dgv.DefaultCellStyle = new DataGridViewCellStyle
@@ -2315,7 +2114,6 @@ namespace POSAPP
             dgv.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
             dgv.ColumnHeadersHeight = 36;
             dgv.RowTemplate.Height = 32;
-            dgv.EnableHeadersVisualStyles = false;
 
             foreach (var col in columns)
                 dgv.Columns.Add(new DataGridViewTextBoxColumn
@@ -2329,13 +2127,14 @@ namespace POSAPP
             {
                 if (System.IO.File.Exists(_dbPath))
                 {
-                    using var conn = new System.Data.SQLite.SQLiteConnection(
-                        $"Data Source={_dbPath};Version=3;");
+                    using var conn = new SQLiteConnection($"Data Source={_dbPath};Version=3;");
                     conn.Open();
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = sql;
                     if (sql.Contains("@today"))
                         cmd.Parameters.AddWithValue("@today", today);
+                    if (sql.Contains("@shiftId"))
+                        cmd.Parameters.AddWithValue("@shiftId", ShiftState.ShiftId);
 
                     using var rdr = cmd.ExecuteReader();
                     while (rdr.Read())
@@ -2346,12 +2145,11 @@ namespace POSAPP
                             if (rdr.IsDBNull(i)) { row[i] = ""; continue; }
                             var val = rdr.GetValue(i);
 
-                            // Format decimal/amount columns nicely
                             if (val is decimal d)
-                                row[i] = FormatAmount(d);  // ✅ uses FormatAmount (fixed above)
+                                row[i] = FormatAmount(d);
                             else if (decimal.TryParse(val.ToString(), out decimal pd) &&
                                      (columns[i] == "Amount" || columns[i] == "Refund"))
-                                row[i] = FormatAmount(pd);  // ✅ uses FormatAmount
+                                row[i] = FormatAmount(pd);
                             else
                                 row[i] = val.ToString();
                         }
@@ -2382,6 +2180,7 @@ namespace POSAPP
             dlg.KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) dlg.Close(); };
             dlg.ShowDialog(this);
         }
+
         // ══════════════════════════════════════════════════════════════════
         // DATA MODELS
         // ══════════════════════════════════════════════════════════════════

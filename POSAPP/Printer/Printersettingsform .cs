@@ -149,7 +149,8 @@ namespace POSAPP.Printer
         private static readonly Color CardSel = Color.FromArgb(28, 50, 38);
         private static readonly Color CardNorm = Color.FromArgb(32, 35, 44);
       
-        private CheckBox _chkAllowOutOfStock;   // ← ADD THIS
+        private CheckBox _chkAllowOutOfStock;
+        private Button _btnSave; // ← ADD THIS
 
         // ── Controls ──────────────────────────────────────────────────────────
         private Panel _cardThermal, _cardA4;
@@ -264,6 +265,7 @@ namespace POSAPP.Printer
                 Checked = StockSettings.AllowOutOfStockSale
             };
             pnlStockSetting.Controls.Add(_chkAllowOutOfStock);
+            _chkAllowOutOfStock.CheckedChanged += (s, e) => UpdateSaveButtonText();
 
             // ── Thermal options ───────────────────────────────────────────────
             _pThermalOpts = new Panel
@@ -359,11 +361,11 @@ namespace POSAPP.Printer
 
             // ── Save button ───────────────────────────────────────────────────
             // ── Save button ───────────────────────────────────────────────────
-            var btnSave = MakeBtn("💾 Save Printer Settings", AccGreen, Color.White,
-                                  new Point(18, 486), new Size(280, 42));
-            btnSave.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
-            btnSave.Click += BtnSave_Click;
-            btnSave.Click += (s, e) => Close();   // Auto close after save
+            _btnSave = MakeBtn("💾 Save Printer Settings", AccGreen, Color.White,
+                      new Point(18, 486), new Size(280, 42));
+            _btnSave.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+            _btnSave.Click += BtnSave_Click;
+            _btnSave.Click += (s, e) => Close(); // Auto close after save
 
             // ── Close button ──────────────────────────────────────────────────
             var btnClose2 = MakeBtn("✖ Close", Color.FromArgb(55, 60, 78), TextMuted,
@@ -384,7 +386,7 @@ namespace POSAPP.Printer
                 pHead, lblSub, lblChoose,
                 _cardThermal, _cardA4,
                 _pThermalOpts, _pA4Opts,pnlStockSetting,
-                _lblStatus, btnSave, btnClose2
+                _lblStatus, _btnSave, btnClose2
             });
             pHead.BringToFront();
 
@@ -421,7 +423,17 @@ namespace POSAPP.Printer
             _pThermalOpts.Visible = type == PrinterPreference.PrinterType.Thermal;
             _pA4Opts.Visible = type == PrinterPreference.PrinterType.A4;
         }
+        private void UpdateSaveButtonText()
+        {
+            if (_btnSave == null) return;
 
+            // Compare with the value that was loaded/saved
+            bool stockChanged = _chkAllowOutOfStock.Checked != StockSettings.AllowOutOfStockSale;
+
+            _btnSave.Text = stockChanged
+                ? "💾 Save Stock Setting"
+                : "💾 Save Printer Settings";
+        }
         private void ApplyCardStyle(Panel card, bool selected)
         {
             card.BackColor = selected ? CardSel : CardNorm;
@@ -433,26 +445,31 @@ namespace POSAPP.Printer
         // ══════════════════════════════════════════════════════════════════════
         private void BtnSave_Click(object sender, EventArgs e)
         {
+            bool stockChanged = _chkAllowOutOfStock.Checked != StockSettings.AllowOutOfStockSale;
             // Thermal printer name (strip emoji prefix)
-            string thermalName = _cmbThermal.SelectedItem?.ToString() ?? "";
-            if (thermalName.StartsWith("🔥 ")) thermalName = thermalName[3..].Trim();
-            if (thermalName == "(Select Printer)") thermalName = "";
-            PrinterPreference.ThermalPrinterName = thermalName;
+            if (!stockChanged)
+            {
+                string thermalName = _cmbThermal.SelectedItem?.ToString() ?? "";
+                if (thermalName.StartsWith("🔥 ")) thermalName = thermalName[3..].Trim();
+                if (thermalName == "(Select Printer)") thermalName = "";
+                PrinterPreference.ThermalPrinterName = thermalName;
 
-            // Network IP
-            string ip = _txtIp.Text.Trim();
-            PrinterPreference.ThermalNetworkIp =
-                ip.StartsWith("e.g") || string.IsNullOrWhiteSpace(ip) ? "" : ip;
+                // Network IP
+                string ip = _txtIp.Text.Trim();
+                PrinterPreference.ThermalNetworkIp =
+                    ip.StartsWith("e.g") || string.IsNullOrWhiteSpace(ip) ? "" : ip;
 
-            // A4 printer name
-            PrinterPreference.A4PrinterName = _cmbA4.SelectedItem?.ToString() ?? "";
-             
-            PrinterPreference.Save();
-            // ── Stock settings ──────────────────────────────────────────────
-            StockSettings.AllowOutOfStockSale = _chkAllowOutOfStock.Checked;
-            StockSettings.Save();
+                // A4 printer name
+                PrinterPreference.A4PrinterName = _cmbA4.SelectedItem?.ToString() ?? "";
 
-            SetStatus("✓  Settings saved successfully!", true);
+                PrinterPreference.Save();
+            }
+                // ── Stock settings ──────────────────────────────────────────────
+                StockSettings.AllowOutOfStockSale = _chkAllowOutOfStock.Checked;
+                StockSettings.Save();
+
+                SetStatus("✓  Settings saved successfully!", true);
+            
         }
 
         private void SetStatus(string msg, bool ok)

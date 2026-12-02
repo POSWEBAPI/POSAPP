@@ -566,198 +566,198 @@ namespace POSAPP
             panelContent.Controls.Add(inner);
         }
 
-        // ── RebuildInner ──────────────────────────────────────────────────
-        // Builds the dashboard's three content rows as TableLayoutPanels with
-        // percentage-width columns (instead of hand-computed pixel offsets).
-        // Each row is Dock=Top inside `inner`, and cards inside each row are
-        // Dock=Fill within their cell — so the whole grid restretches to any
-        // window width/DPI automatically, without needing to recompute a
-        // single coordinate by hand.
-        private void RebuildInner(Panel inner)
-        {
-            inner.Controls.Clear();
-            const int gap = 16;
+    //    // ── RebuildInner ──────────────────────────────────────────────────
+    //    // Builds the dashboard's three content rows as TableLayoutPanels with
+    //    // percentage-width columns (instead of hand-computed pixel offsets).
+    //    // Each row is Dock=Top inside `inner`, and cards inside each row are
+    //    // Dock=Fill within their cell — so the whole grid restretches to any
+    //    // window width/DPI automatically, without needing to recompute a
+    //    // single coordinate by hand.
+    //    private void RebuildInner(Panel inner)
+    //    {
+    //        inner.Controls.Clear();
+    //        const int gap = 16;
 
-            int availH = Math.Max(650, panelContent.ClientSize.Height - panelContent.Padding.Vertical - 8);
+    //        int availH = Math.Max(650, panelContent.ClientSize.Height - panelContent.Padding.Vertical - 8);
 
-            // ── STAT CARDS ROW ───────────────────────────────────────────
-            _dashStats = LoadDashboardStats();
-            _statAnimTimer = AnimateProgress(_statAnimTimer, v => _statAnimProgress = v,
-           () => { if (_statCards != null) foreach (var sc in _statCards) sc?.Invalidate(); },
-           durationMs: 1700);
+    //        // ── STAT CARDS ROW ───────────────────────────────────────────
+    //        _dashStats = LoadDashboardStats();
+    //        _statAnimTimer = AnimateProgress(_statAnimTimer, v => _statAnimProgress = v,
+    //       () => { if (_statCards != null) foreach (var sc in _statCards) sc?.Invalidate(); },
+    //       durationMs: 1700);
 
-            var (salesVals, salesLabels) = LoadSalesOverviewData();
-            _salesChartVals = salesVals;
-            _salesChartLabels = salesLabels;
-            _salesChartMax = Math.Max(10m, _salesChartVals.Max() * 1.15m);
+    //        var (salesVals, salesLabels) = LoadSalesOverviewData();
+    //        _salesChartVals = salesVals;
+    //        _salesChartLabels = salesLabels;
+    //        _salesChartMax = Math.Max(10m, _salesChartVals.Max() * 1.15m);
 
-            var statData = new[]
-            {
-        new { Icon="🛒", Val=FormatAmount(_dashStats.salesToday),    Lbl="Total Sales Today",  Pos=true,  Accent=C_Blue,   Bg=Color.FromArgb(232,241,255) },
-        new { Icon="📋", Val=_dashStats.orderCount.ToString(),       Lbl="Sales Orders",       Pos=true,  Accent=C_Green,  Bg=Color.FromArgb(226,250,240) },
-        new { Icon="⏳", Val=_dashStats.unpaidCount.ToString(),      Lbl="Unpaid Invoices",    Pos=_dashStats.unpaidCount == 0, Accent=C_Amber, Bg=Color.FromArgb(255,246,228) },
-        new { Icon="↩",  Val=FormatAmount(_dashStats.returnsTotal),  Lbl="Sales Returns",      Pos=false, Accent=C_Purple, Bg=Color.FromArgb(241,236,255) },
-    };
+    //        var statData = new[]
+    //        {
+    //    new { Icon="🛒", Val=FormatAmount(_dashStats.salesToday),    Lbl="Total Sales Today",  Pos=true,  Accent=C_Blue,   Bg=Color.FromArgb(232,241,255) },
+    //    new { Icon="📋", Val=_dashStats.orderCount.ToString(),       Lbl="Sales Orders",       Pos=true,  Accent=C_Green,  Bg=Color.FromArgb(226,250,240) },
+    //    new { Icon="⏳", Val=_dashStats.unpaidCount.ToString(),      Lbl="Unpaid Invoices",    Pos=_dashStats.unpaidCount == 0, Accent=C_Amber, Bg=Color.FromArgb(255,246,228) },
+    //    new { Icon="↩",  Val=FormatAmount(_dashStats.returnsTotal),  Lbl="Sales Returns",      Pos=false, Accent=C_Purple, Bg=Color.FromArgb(241,236,255) },
+    //};
 
-            int statH = Math.Max(96, (int)(availH * 0.13));
-            var statsRow = new TableLayoutPanel
-            {
-                Dock = DockStyle.Top,
-                Height = statH,
-                Margin = new Padding(0, 4, 0, gap),
-                ColumnCount = statData.Length,
-                RowCount = 1,
-                BackColor = Color.Transparent
-            };
-            for (int i = 0; i < statData.Length; i++)
-                statsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / statData.Length));
-            statsRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+    //        int statH = Math.Max(96, (int)(availH * 0.13));
+    //        var statsRow = new TableLayoutPanel
+    //        {
+    //            Dock = DockStyle.Top,
+    //            Height = statH,
+    //            Margin = new Padding(0, 4, 0, gap),
+    //            ColumnCount = statData.Length,
+    //            RowCount = 1,
+    //            BackColor = Color.Transparent
+    //        };
+    //        for (int i = 0; i < statData.Length; i++)
+    //            statsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / statData.Length));
+    //        statsRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            for (int i = 0; i < statData.Length; i++)
-            {
-                var d = statData[i];
-                int capturedI = i;
-                var card = MakeCard(0, 0, 0, 0);
-                card.Dock = DockStyle.Fill;
-                card.Margin = new Padding(i == 0 ? 0 : gap / 2, 0, i == statData.Length - 1 ? 0 : gap / 2, 0);
-                card.Cursor = Cursors.Hand;
-                _statCards[i] = card;
+    //        for (int i = 0; i < statData.Length; i++)
+    //        {
+    //            var d = statData[i];
+    //            int capturedI = i;
+    //            var card = MakeCard(0, 0, 0, 0);
+    //            card.Dock = DockStyle.Fill;
+    //            card.Margin = new Padding(i == 0 ? 0 : gap / 2, 0, i == statData.Length - 1 ? 0 : gap / 2, 0);
+    //            card.Cursor = Cursors.Hand;
+    //            _statCards[i] = card;
 
-                card.Paint += (s, e) =>
-                {
-                    var g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
+    //            card.Paint += (s, e) =>
+    //            {
+    //                var g = e.Graphics;
+    //                g.SmoothingMode = SmoothingMode.AntiAlias;
 
-                    string liveVal = capturedI switch
-                    {
-                        0 => FormatAmount(_dashStats.salesToday * (decimal)_statAnimProgress),
-                        1 => ((int)(_dashStats.orderCount * _statAnimProgress)).ToString(),
-                        2 => ((int)(_dashStats.unpaidCount * _statAnimProgress)).ToString(),
-                        3 => FormatAmount(_dashStats.returnsTotal * (decimal)_statAnimProgress),
-                        _ => ""
-                    };
+    //                string liveVal = capturedI switch
+    //                {
+    //                    0 => FormatAmount(_dashStats.salesToday * (decimal)_statAnimProgress),
+    //                    1 => ((int)(_dashStats.orderCount * _statAnimProgress)).ToString(),
+    //                    2 => ((int)(_dashStats.unpaidCount * _statAnimProgress)).ToString(),
+    //                    3 => FormatAmount(_dashStats.returnsTotal * (decimal)_statAnimProgress),
+    //                    _ => ""
+    //                };
 
-                    // Top accent stripe
-                    using var stripePath = RoundRect(new Rectangle(0, 0, card.Width, 8), 4);
-                    g.SetClip(new Rectangle(0, 0, card.Width, 4));
-                    g.FillPath(new SolidBrush(d.Accent), stripePath);
-                    g.ResetClip();
+    //                // Top accent stripe
+    //                using var stripePath = RoundRect(new Rectangle(0, 0, card.Width, 8), 4);
+    //                g.SetClip(new Rectangle(0, 0, card.Width, 4));
+    //                g.FillPath(new SolidBrush(d.Accent), stripePath);
+    //                g.ResetClip();
 
-                    // Icon circle
-                    var iconRc = new Rectangle(20, 20, 46, 46);
-                    using var iconPath = RoundRect(iconRc, 23);
-                    g.FillPath(new SolidBrush(d.Bg), iconPath);
-                    using var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                    g.DrawString(d.Icon, new Font("Segoe UI Emoji", 16F),
-                        new SolidBrush(d.Accent), iconRc, sfC);
+    //                // Icon circle
+    //                var iconRc = new Rectangle(20, 20, 46, 46);
+    //                using var iconPath = RoundRect(iconRc, 23);
+    //                g.FillPath(new SolidBrush(d.Bg), iconPath);
+    //                using var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+    //                g.DrawString(d.Icon, new Font("Segoe UI Emoji", 16F),
+    //                    new SolidBrush(d.Accent), iconRc, sfC);
 
-                    // Label
-                    g.DrawString(d.Lbl, F_Small, new SolidBrush(C_Slate), new PointF(78, 22));
+    //                // Label
+    //                g.DrawString(d.Lbl, F_Small, new SolidBrush(C_Slate), new PointF(78, 22));
 
-                    // Value
-                    g.DrawString(liveVal, F_Num, new SolidBrush(C_Navy), new PointF(76, 42));
-                };
+    //                // Value
+    //                g.DrawString(liveVal, F_Num, new SolidBrush(C_Navy), new PointF(76, 42));
+    //            };
 
-                card.Click += (s, e) => StatCard_Click(capturedI);
-                statsRow.Controls.Add(card, i, 0);
-            }
+    //            card.Click += (s, e) => StatCard_Click(capturedI);
+    //            statsRow.Controls.Add(card, i, 0);
+    //        }
 
-            // ── MIDDLE ROW ────────────────────────────────────────────────
-            // Column weights (42/30/28) mirror the original proportions, but
-            // as TableLayoutPanel percent columns instead of cw-multiplied
-            // pixel math, so they hold their proportions at any width.
-            int midH = Math.Max(260, (int)(availH * 0.34));
-            var middleRow = new TableLayoutPanel
-            {
-                Dock = DockStyle.Top,
-                Height = midH,
-                Margin = new Padding(0, 0, 0, gap),
-                ColumnCount = 3,
-                RowCount = 1,
-                BackColor = Color.Transparent
-            };
-            middleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42f));
-            middleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30f));
-            middleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28f));
-            middleRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+    //        // ── MIDDLE ROW ────────────────────────────────────────────────
+    //        // Column weights (42/30/28) mirror the original proportions, but
+    //        // as TableLayoutPanel percent columns instead of cw-multiplied
+    //        // pixel math, so they hold their proportions at any width.
+    //        int midH = Math.Max(260, (int)(availH * 0.34));
+    //        var middleRow = new TableLayoutPanel
+    //        {
+    //            Dock = DockStyle.Top,
+    //            Height = midH,
+    //            Margin = new Padding(0, 0, 0, gap),
+    //            ColumnCount = 3,
+    //            RowCount = 1,
+    //            BackColor = Color.Transparent
+    //        };
+    //        middleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42f));
+    //        middleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30f));
+    //        middleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28f));
+    //        middleRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            var salesCard = MakeCard(0, 0, 0, 0);
-            salesCard.Dock = DockStyle.Fill;
-            salesCard.Margin = new Padding(0, 0, gap / 2, 0);
-            salesCard.Paint += PaintSalesChart;
-            middleRow.Controls.Add(salesCard, 0, 0);
-            _chartAnimTimer = AnimateProgress(_chartAnimTimer, v => _chartAnimProgress = v,
-     () => salesCard.Invalidate(),
-     durationMs: 1700);
+    //        var salesCard = MakeCard(0, 0, 0, 0);
+    //        salesCard.Dock = DockStyle.Fill;
+    //        salesCard.Margin = new Padding(0, 0, gap / 2, 0);
+    //        salesCard.Paint += PaintSalesChart;
+    //        middleRow.Controls.Add(salesCard, 0, 0);
+    //        _chartAnimTimer = AnimateProgress(_chartAnimTimer, v => _chartAnimProgress = v,
+    // () => salesCard.Invalidate(),
+    // durationMs: 1700);
 
-            var topProdCard = MakeCard(0, 0, 0, 0);
-            topProdCard.Dock = DockStyle.Fill;
-            topProdCard.Margin = new Padding(gap / 2, 0, gap / 2, 0);
-            topProdCard.Paint += PaintTopProducts;
-            _topProductsPanel = topProdCard;
-            _topProductsPanel.MouseMove += TopProducts_MouseMove;
-            _topProductsPanel.MouseLeave += TopProducts_MouseLeave;
-            middleRow.Controls.Add(topProdCard, 1, 0);
+    //        var topProdCard = MakeCard(0, 0, 0, 0);
+    //        topProdCard.Dock = DockStyle.Fill;
+    //        topProdCard.Margin = new Padding(gap / 2, 0, gap / 2, 0);
+    //        topProdCard.Paint += PaintTopProducts;
+    //        _topProductsPanel = topProdCard;
+    //        _topProductsPanel.MouseMove += TopProducts_MouseMove;
+    //        _topProductsPanel.MouseLeave += TopProducts_MouseLeave;
+    //        middleRow.Controls.Add(topProdCard, 1, 0);
 
-            _topProdAnimTimer = AnimateProgress(_topProdAnimTimer, v => _topProdAnimProgress = v,
-       () => _topProductsPanel?.Invalidate(),
-       durationMs: 1700);
+    //        _topProdAnimTimer = AnimateProgress(_topProdAnimTimer, v => _topProdAnimProgress = v,
+    //   () => _topProductsPanel?.Invalidate(),
+    //   durationMs: 1700);
 
-            var lowStockCard = MakeCard(0, 0, 0, 0);
-            lowStockCard.Dock = DockStyle.Fill;
-            lowStockCard.Margin = new Padding(gap / 2, 0, 0, 0);
-            lowStockCard.Paint += PaintLowStock;
-            middleRow.Controls.Add(lowStockCard, 2, 0);
+    //        var lowStockCard = MakeCard(0, 0, 0, 0);
+    //        lowStockCard.Dock = DockStyle.Fill;
+    //        lowStockCard.Margin = new Padding(gap / 2, 0, 0, 0);
+    //        lowStockCard.Paint += PaintLowStock;
+    //        middleRow.Controls.Add(lowStockCard, 2, 0);
 
-            // ── BOTTOM ROW ────────────────────────────────────────────────
-            int botH = Math.Max(280, availH - statH - midH - gap * 3 - 60);
-            var bottomRow = new TableLayoutPanel
-            {
-                Dock = DockStyle.Top,
-                Height = botH,
-                Margin = new Padding(0),
-                ColumnCount = 3,
-                RowCount = 1,
-                BackColor = Color.Transparent
-            };
-            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48f));
-            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28f));
-            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 24f));
-            bottomRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+    //        // ── BOTTOM ROW ────────────────────────────────────────────────
+    //        int botH = Math.Max(280, availH - statH - midH - gap * 3 - 60);
+    //        var bottomRow = new TableLayoutPanel
+    //        {
+    //            Dock = DockStyle.Top,
+    //            Height = botH,
+    //            Margin = new Padding(0),
+    //            ColumnCount = 3,
+    //            RowCount = 1,
+    //            BackColor = Color.Transparent
+    //        };
+    //        bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48f));
+    //        bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28f));
+    //        bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 24f));
+    //        bottomRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            var txCard = MakeCard(0, 0, 0, 0);
-            txCard.Dock = DockStyle.Fill;
-            txCard.Margin = new Padding(0, 0, gap / 2, 0);
-            BuildTransactionCard(txCard);
-            bottomRow.Controls.Add(txCard, 0, 0);
+    //        var txCard = MakeCard(0, 0, 0, 0);
+    //        txCard.Dock = DockStyle.Fill;
+    //        txCard.Margin = new Padding(0, 0, gap / 2, 0);
+    //        BuildTransactionCard(txCard);
+    //        bottomRow.Controls.Add(txCard, 0, 0);
 
-            _payCard = MakeCard(0, 0, 0, 0);
-            _payCard.Dock = DockStyle.Fill;
-            _payCard.Margin = new Padding(gap / 2, 0, gap / 2, 0);
-            _payCard.Paint += PaintPaymentMethods;
-            bottomRow.Controls.Add(_payCard, 1, 0);
+    //        _payCard = MakeCard(0, 0, 0, 0);
+    //        _payCard.Dock = DockStyle.Fill;
+    //        _payCard.Margin = new Padding(gap / 2, 0, gap / 2, 0);
+    //        _payCard.Paint += PaintPaymentMethods;
+    //        bottomRow.Controls.Add(_payCard, 1, 0);
 
-            _pieAnimTimer = AnimateProgress(_pieAnimTimer, v => _pieAnimProgress = v,
-      () => { _payCard?.Invalidate(); _paymentPanel?.Invalidate(); },
-      durationMs: 1700);
+    //        _pieAnimTimer = AnimateProgress(_pieAnimTimer, v => _pieAnimProgress = v,
+    //  () => { _payCard?.Invalidate(); _paymentPanel?.Invalidate(); },
+    //  durationMs: 1700);
 
-            var qaCard = MakeCard(0, 0, 0, 0);
-            qaCard.Dock = DockStyle.Fill;
-            qaCard.Margin = new Padding(gap / 2, 0, 0, 0);
-            BuildQuickActionsCard(qaCard);
-            bottomRow.Controls.Add(qaCard, 2, 0);
+    //        var qaCard = MakeCard(0, 0, 0, 0);
+    //        qaCard.Dock = DockStyle.Fill;
+    //        qaCard.Margin = new Padding(gap / 2, 0, 0, 0);
+    //        BuildQuickActionsCard(qaCard);
+    //        bottomRow.Controls.Add(qaCard, 2, 0);
 
-            // Dock=Top stacking in WinForms places the LAST-added control
-            // outermost (closest to the edge) — matching the pattern already
-            // used above for panelTitleBar/panelSidebar/panelMain. So to get
-            // statsRow → middleRow → bottomRow top-to-bottom, they must be
-            // added in the reverse order: bottomRow, middleRow, statsRow.
-            inner.Controls.Add(bottomRow);
-            inner.Controls.Add(middleRow);
-            inner.Controls.Add(statsRow);
+    //        // Dock=Top stacking in WinForms places the LAST-added control
+    //        // outermost (closest to the edge) — matching the pattern already
+    //        // used above for panelTitleBar/panelSidebar/panelMain. So to get
+    //        // statsRow → middleRow → bottomRow top-to-bottom, they must be
+    //        // added in the reverse order: bottomRow, middleRow, statsRow.
+    //        inner.Controls.Add(bottomRow);
+    //        inner.Controls.Add(middleRow);
+    //        inner.Controls.Add(statsRow);
 
-            inner.Height = statH + midH + botH + gap * 3 + 44 + 10;
-        }
+    //        inner.Height = statH + midH + botH + gap * 3 + 44 + 10;
+    //    }
 
         // ── PAINT: Sales Chart ────────────────────────────────────────────
         static readonly int[] _weekVals = { 42, 68, 55, 90, 110, 75, 95 };

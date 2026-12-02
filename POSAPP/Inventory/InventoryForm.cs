@@ -52,7 +52,7 @@ namespace POSAPP.Inventory
         private const int LOW_STOCK_THRESHOLD = 50;
 
         // ──────────────────────────────────────────────────────────────────────
-        public ProductCatalogForm(string apiBaseUrl, int companyId = 2)
+        public ProductCatalogForm(string apiBaseUrl, int companyId)
         {
             _apiBaseUrl = apiBaseUrl;
             _companyId = companyId;
@@ -569,13 +569,55 @@ namespace POSAPP.Inventory
             }
         }
 
-        // ──────────────────────────────────────────────────────────────────────
-        //  Parse JSON → raw StockDto list
-        //  Mirrors the guards in the React fetchStocks():
-        //    { isSuccess: false, message }  -> error, empty list
-        //    { data: [...] } or { isSuccess: true, data: [...] } -> unwrap
-        //    [...]                          -> plain array
-        // ──────────────────────────────────────────────────────────────────────
+        // ── Helpers: case-insensitive, tolerant JSON reading ─────────────────────
+        private static Dictionary<string, JsonElement> Props(JsonElement el)
+        {
+            var d = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+            if (el.ValueKind == JsonValueKind.Object)
+                foreach (var p in el.EnumerateObject()) d[p.Name] = p.Value;   // indexer: no duplicate-key throw
+            return d;
+        }
+
+        private static string Str(Dictionary<string, JsonElement> d, params string[] keys)
+        {
+            foreach (var k in keys)
+                if (d.TryGetValue(k, out var v) && v.ValueKind != JsonValueKind.Null && v.ValueKind != JsonValueKind.Undefined)
+                    return v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "") : v.ToString();
+            return "";
+        }
+
+        private static decimal Dec(Dictionary<string, JsonElement> d, params string[] keys)
+        {
+            foreach (var k in keys)
+            {
+                if (!d.TryGetValue(k, out var v)) continue;
+                if (v.ValueKind == JsonValueKind.Number && v.TryGetDecimal(out var n)) return n;
+                if (v.ValueKind == JsonValueKind.String &&
+                    decimal.TryParse(v.GetString(), System.Globalization.NumberStyles.Any,
+                                     System.Globalization.CultureInfo.InvariantCulture, out var s)) return s;
+            }
+            return 0m;
+        }
+
+        // Unwraps { data: { data: [...] } } / { data: [...] } / [...] (also items/result/results)
+        private static bool TryGetArray(JsonElement root, out JsonElement arr)
+        {
+            arr = root;
+            for (int depth = 0; depth < 4; depth++)
+            {
+                if (arr.ValueKind == JsonValueKind.Array) return true;
+                if (arr.ValueKind != JsonValueKind.Object) return false;
+
+                var p = Props(arr);
+                bool found = false;
+                foreach (var key in new[] { "data", "items", "result", "results", "value" })
+                    if (p.TryGetValue(key, out var next)) { arr = next; found = true; break; }
+                if (!found) return false;
+            }
+            return arr.ValueKind == JsonValueKind.Array;
+        }
+
+        // ── Stock ────────────────────────────────────────────────────────────────
         private static List<StockDto> ParseStockRaw(string json, out string? errorMessage)
         {
             errorMessage = null;
@@ -585,60 +627,45 @@ namespace POSAPP.Inventory
             try { root = JsonSerializer.Deserialize<JsonElement>(json); }
             catch { errorMessage = "Unexpected response from stock API"; return list; }
 
-            if (root.ValueKind == JsonValueKind.Object &&
-                root.TryGetProperty("isSuccess", out var successEl) &&
-                successEl.ValueKind == JsonValueKind.False)
+            if (root.ValueKind == JsonValueKind.Object)
             {
-                errorMessage = root.TryGetProperty("message", out var msgEl)
-                    ? (msgEl.GetString() ?? "Failed to load stock data")
-                    : "Failed to load stock data";
-                return list;
+                var rp = Props(root);
+                if (rp.TryGetValue("isSuccess", out var ok) && ok.ValueKind == JsonValueKind.False)
+                {
+                    errorMessage = Str(rp, "message");
+                    if (errorMessage == "") errorMessage = "Failed to load stock data";
+                    return list;
+                }
             }
 
-            JsonElement arr = root;
-            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out var dataEl))
-                arr = dataEl;
-
-            if (arr.ValueKind != JsonValueKind.Array)
+            if (!TryGetArray(root, out var arr))
             {
                 errorMessage = "Unexpected response from stock API";
                 return list;
             }
 
-            foreach (var item in arr.EnumerateArray())
+            foreach (var el in arr.EnumerateArray())
             {
-                string S(string key) =>
-                    item.TryGetProperty(key, out var p)
-                        ? (p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : p.ToString())
-                        : "";
-
-                decimal D(string key) =>
-                    item.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.Number
-                        ? p.GetDecimal() : 0m;
-
+                var d = Props(el);
                 list.Add(new StockDto
                 {
-                    PkStockId = S("pkStockID"),
-                    ItemId = S("itemID"),
-                    ItemCode = S("itemCode"),
-                    ItemName = S("itemName"),
-                    Uom = S("uom"),
-                    Opening = D("openingStk"),
-                    Received = D("receivedQty"),
-                    Sales = D("saleQty"),
-                    SalesReturn = D("salesReturnQty"),
-                    PurchaseReturn = D("purchaseReturnQty"),
-                    OnHand = D("onHandQty"),
+                    PkStockId = Str(d, "pkStockID", "stockID", "id"),
+                    ItemId = Str(d, "itemID", "itemId"),
+                    ItemCode = Str(d, "itemCode", "sku"),
+                    ItemName = Str(d, "itemName", "name"),
+                    Uom = Str(d, "uom", "unit"),
+                    Opening = Dec(d, "openingStk", "openingStock", "opening"),
+                    Received = Dec(d, "receivedQty", "received"),
+                    Sales = Dec(d, "saleQty", "salesQty", "sales"),
+                    SalesReturn = Dec(d, "salesReturnQty", "salesReturn"),
+                    PurchaseReturn = Dec(d, "purchaseReturnQty", "purchaseReturn"),
+                    OnHand = Dec(d, "onHandQty", "onHand", "closingStk"),
                 });
             }
-
             return list;
         }
 
-        // ──────────────────────────────────────────────────────────────────────
-        //  Parse JSON → ItemDto list
-        //  Mirrors: const items = itemsRes?.data?.data || itemsRes?.data || [];
-        // ──────────────────────────────────────────────────────────────────────
+        // ── Items ────────────────────────────────────────────────────────────────
         private static List<ItemDto> ParseItems(string json)
         {
             var list = new List<ItemDto>();
@@ -647,29 +674,18 @@ namespace POSAPP.Inventory
             try { root = JsonSerializer.Deserialize<JsonElement>(json); }
             catch { return list; }
 
-            JsonElement arr = root;
-            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out var dataEl))
-                arr = dataEl;
+            if (!TryGetArray(root, out var arr)) return list;
 
-            if (arr.ValueKind != JsonValueKind.Array) return list;
-
-            foreach (var item in arr.EnumerateArray())
+            foreach (var el in arr.EnumerateArray())
             {
-                string S(string key) =>
-                    item.TryGetProperty(key, out var p) ? p.GetString() ?? "" : "";
-                string SAny(string key) =>
-                    item.TryGetProperty(key, out var p)
-                        ? (p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : p.ToString())
-                        : "";
-
+                var d = Props(el);
                 list.Add(new ItemDto
                 {
-                    ItemId = SAny("itemID"),
-                    Sku = S("sku"),
-                    ItemName = S("itemName"),
+                    ItemId = Str(d, "itemID", "itemId", "id"),
+                    Sku = Str(d, "sku", "itemCode"),
+                    ItemName = Str(d, "itemName", "name"),
                 });
             }
-
             return list;
         }
 

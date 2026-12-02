@@ -19,32 +19,16 @@ namespace POSAPP.Security
         [JsonPropertyName("canDelete")] public bool CanDelete { get; set; }
     }
 
-    /// <summary>
-    /// Loads the logged-in role's menu rights once at login, caches them in
-    /// memory for the session, and mirrors them to SQLite so rights still
-    /// apply when the POS runs offline.
-    ///
-    /// Call ONCE after login:
-    ///     await RightsManager.LoadAsync(CurrentUser.RoleID, isOnline);
-    ///
-    /// Then anywhere:
-    ///     if (RightsManager.CanView("/sales")) { ... }
-    /// </summary>
+ 
     public static class RightsManager
-    {
-        // Keyed case-insensitively so casing drift between the DB seed and
-        // the C# call sites can never silently deny access.
+    { 
         private static Dictionary<string, MenuRightDto> _rights =
             new Dictionary<string, MenuRightDto>(StringComparer.OrdinalIgnoreCase);
 
         public static bool IsLoaded { get; private set; }
 
         private static string DbPath() =>
-            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ShriPOS.db");
-
-        // ==============================================================
-        // LOAD
-        // ==============================================================
+            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ShriPOS.db"); 
         public static async Task LoadAsync(int roleId, bool isOnline)
         {
             _rights.Clear();
@@ -80,11 +64,7 @@ namespace POSAPP.Security
         {
             _rights.Clear();
             IsLoaded = false;
-        }
-
-        // ==============================================================
-        // CHECKS
-        // ==============================================================
+        } 
         public static bool CanView(string menuKey) =>
             _rights.TryGetValue(menuKey ?? "", out var r) && r.CanView;
 
@@ -96,10 +76,7 @@ namespace POSAPP.Security
 
         public static bool CanDelete(string menuKey) =>
             _rights.TryGetValue(menuKey ?? "", out var r) && r.CanDelete;
-
-        // ==============================================================
-        // API
-        // ==============================================================
+         
         private static async Task<List<MenuRightDto>> TryFetchFromApiAsync(int roleId)
         {
             try
@@ -119,10 +96,7 @@ namespace POSAPP.Security
                 return null;
             }
         }
-
-        // ==============================================================
-        // LOCAL SQLITE MIRROR
-        // ==============================================================
+         
         private static void EnsureSchema(SQLiteConnection conn)
         {
             const string sql = @"

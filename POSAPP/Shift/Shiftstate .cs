@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Data.SQLite;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -14,7 +15,7 @@ namespace POSAPP.Shift
     {
         // ── Read-only properties ──────────────────────────────────────────
         public static bool IsOpen { get; private set; }
-        public static decimal OpeningFloat { get; private set; } = 1200;
+        public static decimal OpeningFloat { get; private set; }          // was hard-coded 1200
         public static decimal CashReceived { get; private set; }
         public static decimal BankReceived { get; private set; }
         public static decimal CardReceived { get; private set; }
@@ -32,26 +33,21 @@ namespace POSAPP.Shift
         public static decimal DeclaredBank { get; private set; }
         public static bool HasDeclaration { get; private set; }
 
-    
+        /// <summary>User whose shift this session is tracking (set by RefreshShiftStatusAsync).</summary>
+        private static int _sessionUserId;
 
-        // ── Pending float — set by FloatManagerForm, consumed by CloseShiftForm ──
+        // ── Pending float ─────────────────────────────────────────────────
         /// <summary>
-        /// Float amount entered in FloatManagerForm but not yet used to open a shift.
-        /// CloseShiftForm reads this and pre-fills the opening float field.
+        /// Float amount typed on the Shift screen, consumed when the shift is opened.
         /// Reset to 0 once a shift is successfully opened.
         /// </summary>
         public static decimal PendingFloat { get; private set; }
 
-        /// <summary>Called from FloatManagerForm "Save" — stores the amount only, does NOT open the shift.</summary>
         public static void SetPendingFloat(decimal amount)
         {
             PendingFloat = amount > 0 ? amount : 0m;
         }
 
-        /// <summary>
-        /// Running float in the drawer:
-        ///   Opening float + all money received − change paid out.
-        /// </summary>
         public static decimal CurrentFloat =>
             OpeningFloat + CashReceived + BankReceived + CardReceived - ChangeGiven;
 
@@ -59,53 +55,82 @@ namespace POSAPP.Shift
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ShriPOS.db");
 
         // ══════════════════════════════════════════════════════════════════
-        //  LOAD FROM DB  ─ call immediately after every login
+        //  SESSION  ─ call on login and logout so one user never inherits another's shift
         // ══════════════════════════════════════════════════════════════════
-        public static void LoadFromDb(int companyId)
+        public static void ClearSession()
+        {
+            Reset();
+            PendingFloat = 0m;
+            CompanyId = 0;
+            _sessionUserId = 0;
+        }
+
+        // ══════════════════════════════════════════════════════════════════
+        //  LOAD FROM DB
+        //  Loads ONLY an OPEN shift that belongs to this company AND this user.
+        //  (Previously it loaded the newest shift of the company regardless of user
+        //   or open/closed state, which made one user's shift appear as another's
+        //   and made IsOpen flip depending on which company id was passed.)
+        // ══════════════════════════════════════════════════════════════════
+        public static void LoadFromDb(int companyId, int userId)
         {
             CompanyId = companyId;
-            Reset();
 
-            if (!File.Exists(DbPath)) return;
+            if (userId <= 0 || !File.Exists(DbPath)) { Reset(); return; }
 
             using var conn = new SQLiteConnection($"Data Source={DbPath};Version=3;");
             conn.Open();
             EnsureTableExists(conn);
 
             using var cmd = new SQLiteCommand(@"
-        SELECT ShiftID, OpenedByUserID, OpeningFloat, OpenedAt,
-               CashReceived, BankReceived, CardReceived,
-               ChangeGiven,  TxCount,      IsOpen
-        FROM   Shifts
-        WHERE  CompanyID = @cid
-        ORDER  BY ShiftID DESC  -- Get most recent shift
-        LIMIT  1;", conn);  // ← Removed IsOpen = 1 filter
-
+                SELECT ShiftID, OpenedByUserID, OpeningFloat, OpenedAt,
+                       CashReceived, BankReceived, CardReceived,
+                       ChangeGiven,  TxCount
+                FROM   Shifts
+                WHERE  CompanyID = @cid
+                  AND  OpenedByUserID = @uid
+                  AND  IsOpen = 1
+                ORDER  BY ShiftID DESC
+                LIMIT  1;", conn);
             cmd.Parameters.AddWithValue("@cid", companyId);
+            cmd.Parameters.AddWithValue("@uid", userId);
 
             using var r = cmd.ExecuteReader();
-            if (!r.Read()) return;
+            if (!r.Read()) { Reset(); return; }
 
-            ShiftId = Convert.ToInt32(r["ShiftID"]);
-            OpenedByUserId = Convert.ToInt32(r["OpenedByUserID"]);
-            OpeningFloat = Convert.ToDecimal(r["OpeningFloat"]);  // ← This will now load!
-            OpenedAt = Convert.ToDateTime(r["OpenedAt"]);
-            CashReceived = r["CashReceived"] == DBNull.Value ? 0m : Convert.ToDecimal(r["CashReceived"]);
-            BankReceived = r["BankReceived"] == DBNull.Value ? 0m : Convert.ToDecimal(r["BankReceived"]);
-            CardReceived = r["CardReceived"] == DBNull.Value ? 0m : Convert.ToDecimal(r["CardReceived"]);
-            ChangeGiven = r["ChangeGiven"] == DBNull.Value ? 0m : Convert.ToDecimal(r["ChangeGiven"]);
-            TxCount = r["TxCount"] == DBNull.Value ? 0 : Convert.ToInt32(r["TxCount"]);
-            IsOpen = r["IsOpen"] != DBNull.Value && Convert.ToBoolean(r["IsOpen"]);
+            // Read everything first, then assign — and set IsOpen LAST — so a UI thread
+            // checking IsOpen during a background refresh never sees a half-reset state.
+            int shiftId = Convert.ToInt32(r["ShiftID"]);
+            int openedBy = Convert.ToInt32(r["OpenedByUserID"]);
+            decimal openingFloat = Convert.ToDecimal(r["OpeningFloat"]);
+            DateTime openedAt = Convert.ToDateTime(r["OpenedAt"]);
+            decimal cash = r["CashReceived"] == DBNull.Value ? 0m : Convert.ToDecimal(r["CashReceived"]);
+            decimal bank = r["BankReceived"] == DBNull.Value ? 0m : Convert.ToDecimal(r["BankReceived"]);
+            decimal card = r["CardReceived"] == DBNull.Value ? 0m : Convert.ToDecimal(r["CardReceived"]);
+            decimal change = r["ChangeGiven"] == DBNull.Value ? 0m : Convert.ToDecimal(r["ChangeGiven"]);
+            int tx = r["TxCount"] == DBNull.Value ? 0 : Convert.ToInt32(r["TxCount"]);
+
+            ShiftId = shiftId;
+            OpenedByUserId = openedBy;
+            OpeningFloat = openingFloat;
+            OpenedAt = openedAt;
+            CashReceived = cash;
+            BankReceived = bank;
+            CardReceived = card;
+            ChangeGiven = change;
+            TxCount = tx;
+            IsOpen = true;
         }
 
+        /// <summary>Back-compat overload: uses the user from the last RefreshShiftStatusAsync.</summary>
+        public static void LoadFromDb(int companyId) => LoadFromDb(companyId, _sessionUserId);
+
         // ══════════════════════════════════════════════════════════════════
-        //  OPEN SHIFT  ─ called from CloseShiftForm
+        //  OPEN SHIFT
         // ══════════════════════════════════════════════════════════════════
         public static async Task<bool> OpenShift(int userId, int companyId, decimal openingAmount)
         {
             if (IsOpen) return false;
-
-            // Always offline for now (online path commented out upstream).
             return await OpenShiftOffline(userId, companyId, openingAmount);
         }
 
@@ -116,6 +141,17 @@ namespace POSAPP.Shift
                 using var conn = new SQLiteConnection($"Data Source={DbPath};Version=3;");
                 conn.Open();
                 EnsureTableExists(conn);
+
+                // Guard: this user must not already have an open shift in this company
+                using (var chk = new SQLiteCommand(@"
+                    SELECT 1 FROM Shifts
+                    WHERE CompanyID = @cid AND OpenedByUserID = @uid AND IsOpen = 1
+                    LIMIT 1;", conn))
+                {
+                    chk.Parameters.AddWithValue("@cid", companyId);
+                    chk.Parameters.AddWithValue("@uid", userId);
+                    if (chk.ExecuteScalar() != null) return Task.FromResult(false);
+                }
 
                 using var cmd = new SQLiteCommand(@"
                     INSERT INTO Shifts
@@ -135,6 +171,7 @@ namespace POSAPP.Shift
                 int localId = Convert.ToInt32(cmd.ExecuteScalar());
 
                 // Update in-memory state
+                _sessionUserId = userId;
                 ShiftId = localId;
                 OpenedByUserId = userId;
                 CompanyId = companyId;
@@ -145,8 +182,8 @@ namespace POSAPP.Shift
                 ChangeGiven = 0m;
                 TxCount = 0;
                 OpenedAt = DateTime.Now;
-                IsOpen = true;
-                PendingFloat = 0m;  // consumed — clear it
+                PendingFloat = 0m;
+                IsOpen = true;          // last
 
                 return Task.FromResult(true);
             }
@@ -158,11 +195,7 @@ namespace POSAPP.Shift
         }
 
         // ══════════════════════════════════════════════════════════════════
-        //  CLOSE SHIFT  ─ called from CloseShiftForm
-        //
-        //  Accepts the declared tender amounts directly.
-        //  Validation (balanced / over / short) is the UI's responsibility;
-        //  ShiftState just persists whatever the user confirmed.
+        //  CLOSE SHIFT
         // ══════════════════════════════════════════════════════════════════
         public static bool CloseShift(int userId,
                                       decimal cash,
@@ -209,6 +242,8 @@ namespace POSAPP.Shift
 
         // ══════════════════════════════════════════════════════════════════
         //  RECORD SALE  ─ called from SalesForm after every tender
+        //  (These per-shift running totals live on the Shifts row, so the shift
+        //   summary is already separated per shift/user — no extra filtering needed.)
         // ══════════════════════════════════════════════════════════════════
         public static void RecordSale(decimal cashTendered,
                                       decimal changeBack,
@@ -250,16 +285,16 @@ namespace POSAPP.Shift
         }
 
         // ══════════════════════════════════════════════════════════════════
-        //  REFRESH  ─ called by CloseShiftForm timer + on load
+        //  REFRESH
         // ══════════════════════════════════════════════════════════════════
         public static async Task RefreshShiftStatusAsync(int companyId, int userId)
         {
-            // Always reload from local DB (online sync handled separately).
-            await Task.Run(() => LoadFromDb(companyId));
+            _sessionUserId = userId;
+            await Task.Run(() => LoadFromDb(companyId, userId));
         }
 
         // ══════════════════════════════════════════════════════════════════
-        //  TENDER DECLARATION  ─ save denominations + payment totals
+        //  TENDER DECLARATION
         // ══════════════════════════════════════════════════════════════════
         public static void SaveTenderDeclaration(int shiftId, int closingUserId,
                                                  int[] quantities,
@@ -347,17 +382,16 @@ namespace POSAPP.Shift
 
             cmd.ExecuteNonQuery();
 
-            // Update in-memory declared state
             DeclaredCash = cash;
             DeclaredCard = card;
             DeclaredBank = bank;
             HasDeclaration = true;
         }
 
-        // ── Get existing tender declaration for the current open shift ────
         public static TenderDeclarationData GetExistingTenderDeclaration(int shiftId)
         {
             var data = new TenderDeclarationData { Exists = false };
+            if (shiftId <= 0) return data;     // no real shift → nothing declared
 
             using var conn = new SQLiteConnection($"Data Source={DbPath};Version=3;");
             conn.Open();
@@ -382,11 +416,11 @@ namespace POSAPP.Shift
             data.TenderId = reader.GetInt32(0);
             for (int i = 0; i < 11; i++)
                 data.Quantities[i] = reader.GetInt32(i + 1);
-            data.CashCounted = reader.GetDecimal(12);
-            data.UpiAmount = reader.GetDecimal(13);
-            data.CardAmount = reader.GetDecimal(14);
-            data.BankAmount = reader.GetDecimal(15);
-            data.GrandTotal = reader.GetDecimal(16);
+            data.CashCounted = Convert.ToDecimal(reader.GetValue(12));
+            data.UpiAmount = Convert.ToDecimal(reader.GetValue(13));
+            data.CardAmount = Convert.ToDecimal(reader.GetValue(14));
+            data.BankAmount = Convert.ToDecimal(reader.GetValue(15));
+            data.GrandTotal = Convert.ToDecimal(reader.GetValue(16));
 
             return data;
         }
@@ -404,7 +438,7 @@ namespace POSAPP.Shift
         }
 
         // ══════════════════════════════════════════════════════════════════
-        //  OFFLINE SYNC  ─ push pending shifts to server when back online
+        //  OFFLINE SYNC
         // ══════════════════════════════════════════════════════════════════
         public static async Task SyncPendingShifts()
         {

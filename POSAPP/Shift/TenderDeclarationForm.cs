@@ -72,14 +72,13 @@ namespace POSAPP.Shift
 
         private TextBox? _txtCardAmt, _txtBankAmt;
 
-        // ══════════════════════════════════════════════════════════════════
         public TenderDeclarationForm(int closingUserId,
-                                     string currencySymbol = "P",
-                                     int companyid = 1)
+                                  string currencySymbol = "P",
+                                  int companyid = 1)
         {
             _closingUserId = closingUserId;
             _sym = string.IsNullOrWhiteSpace(currencySymbol) ? "P" : currencySymbol.Trim();
-            Task _ = ShiftState.RefreshShiftStatusAsync(companyid, _closingUserId);
+            // ShiftState is refreshed by the Dashboard (with the selected company) before this form opens.
             InitForm();
             BuildUI();
             LoadExistingDeclaration();
@@ -817,6 +816,13 @@ namespace POSAPP.Shift
         // ══════════════════════════════════════════════════════════════════
         private void BtnConfirm_Click(object? sender, EventArgs e)
         {
+
+            if (!ShiftState.IsOpen || ShiftState.ShiftId <= 0)
+            {
+                MessageBox.Show("No open shift. Open a shift before declaring tender.",
+                    "No Shift", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             decimal cash = GetCashTotal();
             decimal card = decimal.TryParse(_txtCardAmt?.Text, out decimal c) ? c : 0;
             decimal bank = decimal.TryParse(_txtBankAmt?.Text, out decimal b) ? b : 0;
@@ -842,7 +848,7 @@ namespace POSAPP.Shift
                 for (int i = 0; i < Denoms.Length; i++)
                     int.TryParse(_denomQty[i]?.Text, out quantities[i]);
 
-                int shiftId = ShiftState.ShiftId > 0 ? ShiftState.ShiftId : 1;
+                int shiftId = ShiftState.ShiftId;
                 ShiftState.SaveTenderDeclaration(shiftId, _closingUserId, quantities, cash, card, bank);
 
                 string surplusLine = variance > 0 ? $"Surplus : {Fmt(variance)}\n" : "";
@@ -968,8 +974,7 @@ namespace POSAPP.Shift
                         fNormal, bLtGray,
                         left, y + 34, pageW, StringAlignment.Near);
 
-                // Shift badge (right side)
-                int shiftId = ShiftState.ShiftId > 0 ? ShiftState.ShiftId : 1;
+                int shiftId = ShiftState.ShiftId;
                 FillRect(Color.FromArgb(59, 130, 246), right - 160, y + 10, 160, 60);
                 DrawStr($"SHIFT  #{shiftId}", fSection, bWhite,
                         right - 160, y + 22, 160, StringAlignment.Center);
@@ -1206,7 +1211,7 @@ namespace POSAPP.Shift
         // ══════════════════════════════════════════════════════════════════
         private void LoadExistingDeclaration()
         {
-            int shiftId = ShiftState.ShiftId > 0 ? ShiftState.ShiftId : 1;
+            int shiftId = ShiftState.ShiftId;
             var existing = ShiftState.GetExistingTenderDeclaration(shiftId);
             if (!existing.Exists) return;
 

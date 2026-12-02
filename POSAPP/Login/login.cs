@@ -244,8 +244,17 @@ namespace POSAPP
             CurrentUser.StoreID = user.StoreID;
             CurrentUser.RoleID = user.RoleID;
 
-            // Rights load in the background while the animation plays
+            POSAPP.Shift.ShiftState.ClearSession();     // never inherit a previous user's shift
+
             var rightsTask = POSAPP.Security.RightsManager.LoadAsync(user.RoleID, isOnline: token != null);
+
+            try { await POSAPP.Shift.ShiftState.RefreshShiftStatusAsync(user.CompanyID, user.UserID); }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("Shift refresh at login failed: " + ex.Message);
+                POSAPP.Shift.ShiftState.ClearSession();   // fail closed
+            }
+
             await PlaySuccessAnimationAsync(token == null ? "Offline mode — opening your till…" : null);
             await rightsTask;
 
@@ -253,9 +262,6 @@ namespace POSAPP
             this.Hide();
         }
 
-        // ═════════════════════════════════════════════════════════════════════
-        // DOT ANIMATIONS (loading chase + error/warning shake)
-        // ═════════════════════════════════════════════════════════════════════
         private void InvalidateDots()
         {
             foreach (var d in pinDots) d?.Invalidate();
@@ -331,11 +337,7 @@ namespace POSAPP
         private void HidePinError()
         {
             if (lblPinError != null) lblPinError.Visible = false;
-        }
-
-        // ═════════════════════════════════════════════════════════════════════
-        // TITLE BAR
-        // ═════════════════════════════════════════════════════════════════════
+        } 
         private void panelTitleBar_DoubleClick(object sender, EventArgs e)
             => btnMaximize_Click(sender, e);
 
@@ -384,10 +386,7 @@ namespace POSAPP
 
         private void panelTitleBar_MouseUp(object sender, MouseEventArgs e)
             => _drag = false;
-
-        // ═════════════════════════════════════════════════════════════════════
-        // OTHER EVENTS
-        // ═════════════════════════════════════════════════════════════════════
+         
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
@@ -397,8 +396,7 @@ namespace POSAPP
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             if (_updateInProgress) return true;
-
-            // While logging in / playing the success animation, ignore input
+             
             if (_busy)
                 return keyData == Keys.Escape ? base.ProcessCmdKey(ref msg, keyData) : true;
 
@@ -431,10 +429,7 @@ namespace POSAPP
             _loadTimer?.Dispose();
             base.OnFormClosed(e);
         }
-
-        // ═════════════════════════════════════════════════════════════════════
-        // LOGIN SUCCESS ANIMATION
-        // ═════════════════════════════════════════════════════════════════════
+ 
         private sealed class SuccessOverlay : Control
         {
             public float Progress;                 // 0..1
@@ -470,14 +465,12 @@ namespace POSAPP
             {
                 var g = e.Graphics;
                 if (Width <= 0 || Height <= 0) return;
-
-                // Same navy gradient as the login screen, covering the whole window
+                 
                 using (var bg = new LinearGradientBrush(ClientRectangle,
                     Color.FromArgb(15, 23, 42), Color.FromArgb(30, 41, 70), 45f))
                     g.FillRectangle(bg, ClientRectangle);
 
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                // AntiAlias (not ClearType) so semi-transparent text stays crisp while fading
+                g.SmoothingMode = SmoothingMode.AntiAlias; 
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
 
                 float cx = Width / 2f, cy = Height / 2f - 50, r = 64;
