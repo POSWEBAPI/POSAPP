@@ -74,6 +74,10 @@ namespace POSAPP
         private bool _isSelecting = false;
         private bool _isTendering = false;
         private bool? _onlineCache = null;
+        private System.Windows.Forms.Timer _connectivityTimer;
+        private bool _connectivityCheckInProgress;
+        private bool _wasOnline;
+        private bool _reconnectInProgress;
         private DateTime _onlineChecked = DateTime.MinValue;
         private const int ONLINE_CACHE_SECONDS = 30;
         private string _selectedUpiMethodName = "UPI / QR";
@@ -551,6 +555,7 @@ namespace POSAPP
                 StartProductSyncTimer();
                 StartOfflineOrderSyncTimer();
                 StartStockSyncTimer();
+                StartConnectivityMonitor();
 
                 // 3. Network refreshes — fire and forget, never block the UI
                 _ = LoadNetworkDataAsync();
@@ -561,7 +566,62 @@ namespace POSAPP
                 ShowStatus("Startup error: " + ex.Message, false);
             }
         }
+        private void StartConnectivityMonitor()
+        {
+            if (_connectivityTimer != null) return;
+            _wasOnline = _onlineCache ?? false;
 
+            _connectivityTimer = new System.Windows.Forms.Timer { Interval = 8000 };
+            _connectivityTimer.Tick += async (s, e) => await CheckConnectivityAsync().ConfigureAwait(true);
+            _connectivityTimer.Start();
+        }
+
+        private async Task CheckConnectivityAsync()
+        {
+            if (_connectivityCheckInProgress || this.IsDisposed) return;
+            _connectivityCheckInProgress = true;
+            try
+            {
+                bool now = await IsOnlineAsync().ConfigureAwait(true);
+
+                // refresh the shared cache so GetOnline()/GetOnlineAsync() reflect reality immediately
+                _onlineCache = now;
+                _onlineChecked = DateTime.UtcNow;
+
+                if (now && !_wasOnline)
+                {
+                    _wasOnline = true;
+                    await OnConnectionRestoredAsync().ConfigureAwait(true);
+                }
+                else if (!now && _wasOnline)
+                {
+                    _wasOnline = false;
+                    ShowStatus("📴 Connection lost — working offline with local data.", false);
+                }
+            }
+            catch (Exception ex) { Debug.WriteLine("CheckConnectivityAsync: " + ex.Message); }
+            finally { _connectivityCheckInProgress = false; }
+        }
+
+        private async Task OnConnectionRestoredAsync()
+        {
+            if (_reconnectInProgress) return;
+            _reconnectInProgress = true;
+            try
+            {
+                ShowStatus("🌐 Back online — syncing data…", true);
+
+                // force the product refresh (otherwise skipped by the 5-minute throttle)
+                _lastProductApiRefreshUtc = DateTime.MinValue;
+
+                await LoadNetworkDataAsync().ConfigureAwait(true);   // products, customers, tax, UOM, stock…
+                _ = SyncAllOfflineDataAsync();                       // push queued sales/payments/stock now
+
+                ShowStatus("✓ Online — data synced.", true);
+            }
+            catch (Exception ex) { Debug.WriteLine("OnConnectionRestoredAsync: " + ex.Message); }
+            finally { _reconnectInProgress = false; }
+        }
         private async Task LoadNetworkDataAsync()
         {
             try
@@ -3441,6 +3501,28 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             }
         }
 
+        // ── Reduces server stock for a queued offline sale using the saved payload lines.
+        //    Lines are already in base units. RequestRef is the same format as the online
+        //    path ("{invoiceNo}-{itemId}"), so a retry won't double-reduce if the server
+        //    honours RequestRef. ──
+        private async Task<bool> ReduceStockForOfflineSaleAsync(OfflineSaleRow row)
+        {
+            var payload = JsonSerializer.Deserialize<CreateSalesOrderPayload>(
+                row.Json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            if (payload?.Lines == null) return true;
+
+            foreach (var g in payload.Lines
+                         .Where(l => l.ItemId > 0 && l.Qty > 0)
+                         .GroupBy(l => l.ItemId))
+            {
+                string refKey = $"{row.InvoiceNo}-{g.Key}";
+                bool ok = await ProcessSaleStockAsync(g.Key, _companyId, g.Sum(x => x.Qty), refKey)
+                                    .ConfigureAwait(true);
+                if (!ok) return false;
+            }
+            return true;
+        }
+
         private async Task<bool> SyncOneOfflineSaleAsync(OfflineSaleRow row)
         {
             string soNumber = row.SoNumber;
@@ -3463,6 +3545,18 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             if (string.IsNullOrWhiteSpace(soNumber))
             {
                 // SO exists on server but number couldn't be read — can't invoice automatically.
+                // Still reduce stock so the server inventory is correct.
+                if (row.Stage < 4)
+                {
+                    if (!await ReduceStockForOfflineSaleAsync(row).ConfigureAwait(true))
+                    {
+                        await MarkOfflineOrderAttemptFailedAsync(row.PkId, "Stock reduce failed");
+                        return false;
+                    }
+                    row.Stage = 4;
+                    await SaveOfflineSaleStageAsync(row.PkId, 4, null, row.InvoiceId, row.PaymentId).ConfigureAwait(true);
+                }
+
                 await MarkOfflineOrderAttemptFailedAsync(row.PkId, "SO created but SO number unknown — invoice manually");
                 await MarkOfflineOrderSyncedAsync(row.PkId);
                 return true;
@@ -3494,47 +3588,64 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             }
 
             // ── Stage 2 → customer payment (cash + bank; credit sales have none) ──
-            decimal settle = Math.Min(row.Cash + row.Bank, row.Grand);
-            if (settle > 0.001m)
+            if (row.Stage < 3)
             {
-                int? paymentId = row.PaymentId;
-                int? bankId = row.Bank > 0 ? row.BankAccountId : null;
+                decimal settle = Math.Min(row.Cash + row.Bank, row.Grand);
+                if (settle > 0.001m)
+                {
+                    int? paymentId = row.PaymentId;
+                    int? bankId = row.Bank > 0 ? row.BankAccountId : null;
 
-                if (!paymentId.HasValue || paymentId.Value <= 0)
-                {
-                    var save = new SalesOrderApi.SaveCustomerPaymentPayload
+                    if (!paymentId.HasValue || paymentId.Value <= 0)
                     {
-                        CompanyId = _companyId,
-                        CustomerId = row.CustomerId,
-                        PaymentDate = DateTime.Now,
-                        PaymentMethod = row.Bank > 0 ? "Bank Transfer" : "Cash",
-                        BankAccountId = bankId ?? 0,
-                        ReferenceNo = row.Bank > 0 ? row.BankAccountNo : "",
-                        CurrencyCode = _currencySymbol,
-                        ExchangeRate = 1m,
-                        Description = "POS Sale",
-                        Comments = $"Auto-settled from offline POS sale {row.InvoiceNo} ({soNumber})",
-                        PaymentStatus = "Draft",
-                        CreatedBy = row.CreatedBy,
-                        Settlements = new List<SalesOrderApi.CustomerPaymentSettlementDto>
-                {
-                    new SalesOrderApi.CustomerPaymentSettlementDto
+                        var save = new SalesOrderApi.SaveCustomerPaymentPayload
+                        {
+                            CompanyId = _companyId,
+                            CustomerId = row.CustomerId,
+                            PaymentDate = DateTime.Now,
+                            PaymentMethod = row.Bank > 0 ? "Bank Transfer" : "Cash",
+                            BankAccountId = bankId ?? 0,
+                            ReferenceNo = row.Bank > 0 ? row.BankAccountNo : "",
+                            CurrencyCode = _currencySymbol,
+                            ExchangeRate = 1m,
+                            Description = "POS Sale",
+                            Comments = $"Auto-settled from offline POS sale {row.InvoiceNo} ({soNumber})",
+                            PaymentStatus = "Draft",
+                            CreatedBy = row.CreatedBy,
+                            Settlements = new List<SalesOrderApi.CustomerPaymentSettlementDto>
                     {
-                        InvoiceID = row.InvoiceId ?? 0, InvoiceNo = soNumber,
-                        InvoiceAmount = row.Grand, AmountToSettle = settle
+                        new SalesOrderApi.CustomerPaymentSettlementDto
+                        {
+                            InvoiceID = row.InvoiceId ?? 0, InvoiceNo = soNumber,
+                            InvoiceAmount = row.Grand, AmountToSettle = settle
+                        }
                     }
-                }
-                    };
-                    var res = await SalesOrderApi.SaveCustomerPaymentAsync(save).ConfigureAwait(true);
-                    if (!res.Success || !res.PaymentId.HasValue)
-                    { await MarkOfflineOrderAttemptFailedAsync(row.PkId, "Payment save failed"); return false; }
+                        };
+                        var res = await SalesOrderApi.SaveCustomerPaymentAsync(save).ConfigureAwait(true);
+                        if (!res.Success || !res.PaymentId.HasValue)
+                        { await MarkOfflineOrderAttemptFailedAsync(row.PkId, "Payment save failed"); return false; }
 
-                    paymentId = res.PaymentId;
-                    await SaveOfflineSaleStageAsync(row.PkId, 2, soNumber, row.InvoiceId, paymentId).ConfigureAwait(true);
+                        paymentId = res.PaymentId;
+                        row.PaymentId = paymentId;
+                        await SaveOfflineSaleStageAsync(row.PkId, 2, soNumber, row.InvoiceId, paymentId).ConfigureAwait(true);
+                    }
+
+                    if (!await SalesOrderApi.PostCustomerPaymentAsync(paymentId.Value, row.CreatedBy, bankId).ConfigureAwait(true))
+                    { await MarkOfflineOrderAttemptFailedAsync(row.PkId, "Payment post failed"); return false; }
                 }
 
-                if (!await SalesOrderApi.PostCustomerPaymentAsync(paymentId.Value, row.CreatedBy, bankId).ConfigureAwait(true))
-                { await MarkOfflineOrderAttemptFailedAsync(row.PkId, "Payment post failed"); return false; }
+                row.Stage = 3;
+                await SaveOfflineSaleStageAsync(row.PkId, 3, soNumber, row.InvoiceId, row.PaymentId).ConfigureAwait(true);
+            }
+
+            // ── Stage 3 → reduce server stock (this was missing for offline sales) ──
+            if (row.Stage < 4)
+            {
+                if (!await ReduceStockForOfflineSaleAsync(row).ConfigureAwait(true))
+                { await MarkOfflineOrderAttemptFailedAsync(row.PkId, "Stock reduce failed"); return false; }
+
+                row.Stage = 4;
+                await SaveOfflineSaleStageAsync(row.PkId, 4, soNumber, row.InvoiceId, row.PaymentId).ConfigureAwait(true);
             }
 
             await MarkOfflineOrderSyncedAsync(row.PkId).ConfigureAwait(true);
@@ -6524,6 +6635,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             var usedUoms = GetUsedUomsForItem(prod);
             var availUoms = allUoms.Where(u => !usedUoms.Contains(u.UomId)).ToList();
 
+
             if (availUoms.Count == 0)
             {
                 ShowStatus($"⚠ All UOM variants of {prod.Name} are already in the cart.", false);
@@ -6709,7 +6821,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                     nudQty.Value = 1;
                     nudQty.Enabled = false;
                     btnAdd.Enabled = false;
-                    lblStockHint.Text = $"⛔ Out of stock for {chosen.UomDescription}.";
+                    lblStockHint.Text = $"⛔ Out of stock ({chosen.UomDescription}) — enable in Settings";
                     lblStockHint.ForeColor = AccRed;
                 }
                 else
@@ -6787,6 +6899,22 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             return result; 
         }
 
+        private const string OOS_HINT =
+    "To sell anyway, enable \"Allow selling items even when out of stock\" in Settings → Printer Settings.";
+
+        // Shows an out-of-stock message with a longer-lasting toast so the hint can be read.
+        private void ShowOutOfStock(string message)
+        {
+            string full = $"⛔ {message}\n{OOS_HINT}";
+
+            if (lblStatus != null && !lblStatus.IsDisposed)
+            {
+                lblStatus.Text = $"⛔ {message} — enable in Settings → Printer Settings.";
+                lblStatus.ForeColor = AccRed;
+            }
+            ShowToast(full, isError: true, durationMs: 6000);
+        }
+
         // ══════════════════════════════════════════════════════════════════════
         //  CART
         // ══════════════════════════════════════════════════════════════════════
@@ -6824,14 +6952,14 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             {
                 if (available <= 0)
                 {
-                    ShowStatus($"⛔ {prod.Name} — out of stock.", false);
+                    ShowOutOfStock($"{prod.Name} is out of stock.");
                     return;
                 }
 
                 decimal maxPackQty = Math.Floor(available / unitsPerPack);
                 if (maxPackQty <= currentQtyInCart)
                 {
-                    ShowStatus($"⛔ {prod.Name} — no more stock available for this UOM.", false);
+                    ShowOutOfStock($"{prod.Name} — no more stock available for this UOM.");
                     return;
                 }
 
@@ -6986,13 +7114,16 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             };
             btnPlus.Click += async (s, e) =>
             {
+
                 decimal unitsPerPack = GetUnitsPerPackForCartItem(captured);
                 decimal available = await GetLiveAvailableStockAsync(
                     captured.ItemId, excludeCartItemName: captured.Name, excludeUom: captured.UOM).ConfigureAwait(true);
                 if (!POSAPP.Printer.StockSettings.AllowOutOfStockSale && (captured.Qty + 1) * unitsPerPack > available)
                 {
                     decimal maxPackQty = Math.Floor(available / unitsPerPack);
-                    ShowStatus($"⛔ Cannot exceed available stock for {captured.Name} (max {maxPackQty:F0} × {captured.UOMName}).", false);
+                    ShowOutOfStock(maxPackQty <= 0
+                        ? $"{captured.Name} is out of stock."
+                        : $"Cannot exceed available stock for {captured.Name} (max {maxPackQty:F0} × {captured.UOMName}).");
                     return;
                 }
                 captured.Qty++;
@@ -8314,7 +8445,9 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                         tbQty.BackColor = Color.FromArgb(80, 30, 30);
                         tbQty.Focus();
                         decimal maxPackQty = Math.Floor(available / unitsPerPack);
-                        ShowStatus($"⛔ Only {maxPackQty:F0} × {item.UOMName} of {item.Name} available.", false);
+                        ShowOutOfStock(maxPackQty <= 0
+                            ? $"{item.Name} is out of stock."
+                            : $"Only {maxPackQty:F0} × {item.UOMName} of {item.Name} available.");
                     }
                     else
                     {
@@ -9737,8 +9870,9 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
                 if (overStockItems.Count > 0 && !POSAPP.Printer.StockSettings.AllowOutOfStockSale)
                 {
                     ShowAlert("Insufficient Stock",
-                        "The following items exceed available stock:\n\n" + string.Join("\n", overStockItems) +
-                        "\n\nPlease adjust quantities before completing the sale.",
+                        "The following items are out of stock or exceed available stock:\n\n" +
+                        string.Join("\n", overStockItems) +
+                        "\n\nAdjust the quantities, or enable \"Allow selling items even when out of stock\" in Settings → Printer Settings.",
                         AlertKind.Warning);
                     ShowStatus("⛔ Sale blocked — insufficient stock.", false);
                     return;
@@ -10038,6 +10172,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             _productSyncTimer?.Stop(); _productSyncTimer?.Dispose();
             _offlineOrderSyncTimer?.Stop(); _offlineOrderSyncTimer?.Dispose();
             _stockSyncTimer?.Stop(); _stockSyncTimer?.Dispose();
+            _connectivityTimer?.Stop(); _connectivityTimer?.Dispose();
             _resizeDebounce?.Stop();
             _resizeDebounce?.Dispose();
             _resizeDebounce = null;
@@ -10672,6 +10807,7 @@ CREATE INDEX IF NOT EXISTS IX_PendingCustomerPayments_Unsynced
             _productSyncTimer?.Stop(); _productSyncTimer?.Dispose();
             _offlineOrderSyncTimer?.Stop(); _offlineOrderSyncTimer?.Dispose();
             _stockSyncTimer?.Stop(); _stockSyncTimer?.Dispose();
+            _connectivityTimer?.Stop(); _connectivityTimer?.Dispose();
             _resizeDebounce?.Stop();
             _resizeDebounce?.Dispose();
             _resizeDebounce = null;

@@ -108,6 +108,8 @@ namespace POSAPP
         private decimal[] _salesChartVals = new decimal[7];
         private string[] _salesChartLabels = new string[7];
         private decimal _salesChartMax = 100m;
+        private System.Windows.Forms.Timer _connectivityTimer;
+        private bool _connCheckBusy;
         private static float EaseOutCubic(float t) => 1f - (float)Math.Pow(1 - t, 3);
 
         private static readonly Color[] _pieColors =
@@ -191,7 +193,42 @@ namespace POSAPP
             }
             return _shiftGate;
         }
+        private void StartConnectivityMonitor()
+        {
+            if (_connectivityTimer != null) return;
+            _connectivityTimer = new System.Windows.Forms.Timer { Interval = 8000 };
+            _connectivityTimer.Tick += async (s, e) => await CheckConnectivityAsync();
+            _connectivityTimer.Start();
+        }
 
+        private async Task CheckConnectivityAsync()
+        {
+            if (_connCheckBusy || this.IsDisposed) return;
+            _connCheckBusy = true;
+            try
+            {
+                bool now = await Task.Run(() => IsOnline());
+                if (this.IsDisposed) return;
+
+                bool? prev = _onlineCache;
+                _onlineCache = now;
+                _onlineChecked = DateTime.UtcNow;
+
+                if (prev != now)
+                {
+                    ShowStatus(now ? "Online" : "Offline", now);
+
+                    if (now && prev == false)
+                    {
+                        // Connection restored: re-pull company/store from the API and refresh widgets
+                        await LoadCompanyDataAsync();
+                        _ = RefreshDashboardAsync();
+                    }
+                }
+            }
+            catch (Exception ex) { Debug.WriteLine("CheckConnectivityAsync: " + ex.Message); }
+            finally { _connCheckBusy = false; }
+        }
         private void OnShiftStateChanged()
         {
             if (this.IsDisposed) return;
@@ -278,6 +315,7 @@ namespace POSAPP
             _onlineCache = await Task.Run(() => IsOnline());
             _onlineChecked = DateTime.UtcNow;
             ShowStatus(_onlineCache == true ? "Online" : "Offline", _onlineCache);
+            StartConnectivityMonitor();
 
             try
             {
@@ -1855,6 +1893,7 @@ namespace POSAPP
             _statAnimTimer?.Stop(); _statAnimTimer?.Dispose();
             _resizeDebounce?.Stop(); _resizeDebounce?.Dispose();
             _shiftGate?.Dispose();
+            _connectivityTimer?.Stop(); _connectivityTimer?.Dispose();
             base.OnFormClosed(e);
         }
 
